@@ -23,7 +23,7 @@ export function ImportDialog() {
     setBusy(true);
     const { data: u } = await supabase.auth.getUser();
     const { error } = await supabase.from("recipes").insert({
-      user_id: u.user?.id, source_url: url.trim(), platform, title: title.trim() || "Untitled recipe", sync_status: "pending",
+      user_id: u.user?.id ?? null, source_url: url.trim(), platform, title: title.trim() || "Untitled recipe", sync_status: "pending",
     });
     setBusy(false);
     if (error) { toast.error(error.message); return; }

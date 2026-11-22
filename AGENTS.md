@@ -28,3 +28,7 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+- Sample recipes are rows with `user_id IS NULL`, readable by every signed-in user and not editable; user recipes are owner-scoped by RLS. Why: everyone sees demo data without per-user seeding.
+- Signed-in pages live under `src/routes/_authenticated/` (client-only gate); recipe reads use query options in `src/lib/recipes.ts`. Why: one data-access module and one auth gate.
+- Installability is manifest-only (`public/manifest.webmanifest`), no service worker. Why: avoids stale-cache issues; add offline only on request.
