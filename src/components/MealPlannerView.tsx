@@ -10,6 +10,8 @@ import {
   type MealPlanDay,
   type MealPlanSlot,
 } from "@/lib/meal-plan";
+import { getUniqueRecipesFromIds } from "@/lib/power-features";
+import { MasterPrepBlueprintDialog } from "@/components/MasterPrepBlueprintDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -27,6 +29,15 @@ export function MealPlannerView({ recipes }: { recipes: Recipe[] }) {
     slot: MealPlanSlot;
   } | null>(null);
   const [search, setSearch] = useState("");
+
+  const plannedRecipes = useMemo(() => {
+    const ids: string[] = [];
+    for (const day of MEAL_PLAN_DAYS) {
+      if (plan[day].lunch?.recipeId) ids.push(plan[day].lunch.recipeId);
+      if (plan[day].dinner?.recipeId) ids.push(plan[day].dinner.recipeId);
+    }
+    return getUniqueRecipesFromIds(recipes, ids);
+  }, [plan, recipes]);
 
   const filteredRecipes = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -61,7 +72,7 @@ export function MealPlannerView({ recipes }: { recipes: Recipe[] }) {
           <h1 className="text-3xl font-semibold sm:text-4xl">Weekly Meal Planner</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Plan Lunch &amp; Dinner for Mon–Sun, then batch-send the whole week to your Shopping
-            List.
+            List or generate a Smart Prep Blueprint.
           </p>
         </div>
 
@@ -84,6 +95,12 @@ export function MealPlannerView({ recipes }: { recipes: Recipe[] }) {
               Clear Week
             </Button>
           )}
+          <MasterPrepBlueprintDialog
+            recipes={plannedRecipes}
+            sourceLabel="Weekly Meal Plan"
+            emptyHint="Assign at least one recipe to your Weekly Meal Plan first."
+            size="default"
+          />
           <Button
             type="button"
             disabled={plannedCount === 0}

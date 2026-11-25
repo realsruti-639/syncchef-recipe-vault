@@ -4,29 +4,41 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowLeftRight,
+  BookMarked,
   BookOpen,
+  Camera,
   Check,
   ChefHat,
   Clock,
   ExternalLink,
+  Eye,
   Flame,
   Gauge,
   HeartPulse,
+  Leaf,
   Loader2,
+  Pencil,
   Play,
   Plus,
+  Printer,
+  Recycle,
+  RefreshCw,
   Share2,
   ShoppingCart,
   Sparkles,
   Star,
   Timer,
+  UserRound,
   Utensils,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
+import { getRecipeCreatorName, type NutritionEstimate } from "@/lib/companion-meta";
+import { useCustomCookbooks } from "@/lib/cookbooks";
 import {
   recipeQuery,
   recipesQuery,
+  saveRecipeCreatorName,
   saveRecipeJournal,
   saveRecipeMustTry,
   saveRecipeNutrition,
@@ -41,15 +53,23 @@ import {
   isSafeHttpUrl,
 } from "@/lib/import-parsers";
 import {
+  calculateScaledNutrition,
+  deriveSensoryFlavorBadges,
   findMatchingVaultRecipesForPairing,
+  findSimilarVersionsForRecipe,
+  findZeroWasteLeftoverMatches,
   formatRecipeShareText,
   formatTimerCountdown,
+  getLowCleanupEffortLabel,
+  getQuickLinkCardDetails,
+  isQuickLinkRecipe,
   needsRecipeReview,
-  parseStepWithInlineMeasurements,
+  parseCookingStepSegments,
   scaleIngredientText,
 } from "@/lib/power-features";
 import { addRecipeToShoppingList } from "@/lib/shopping-list";
 import {
+  boostFlavorNaturallyFn,
   estimateRecipeNutritionFn,
   extractRecipeFn,
   suggestHealthyTwistFn,
@@ -57,16 +77,22 @@ import {
   suggestPairingsFn,
 } from "@/lib/sync-server-fns";
 import type {
+  BoostFlavorResult,
   DishPairingSuggestion,
   HealthyTwistResult,
   IngredientSubstituteOption,
 } from "@/lib/extractor.server";
 import { PlatformBadge } from "@/components/PlatformBadge";
 import { ShoppingListDrawer } from "@/components/ShoppingListDrawer";
+import { ThemeToggle } from "@/components/ThemeToggle";
 import { CookingTimersBar, type CookingTimerInstance } from "@/components/CookingTimersBar";
 import { HandsFreeCookingView } from "@/components/HandsFreeCookingView";
+import { CompareVersionsDialog } from "@/components/CompareVersionsDialog";
+import { CompleteCaptionDialog } from "@/components/CompleteCaptionDialog";
+import { PrintableCookbookModal } from "@/components/PrintableCookbookModal";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
@@ -269,6 +295,7 @@ function RecipeDetailContent({
   const qc = useQueryClient();
   const { data: vaultRecipes = [] } = useQuery(recipesQuery);
   const meta = useRecipeCompanionMeta(data);
+  const { cookbooks, createCookbook, toggleRecipeInCookbook } = useCustomCookbooks();
 
   // Feature 3: Personal Cooking Journal & Tweak Notes state
   const [notesDraft, setNotesDraft] = useState(meta.journal?.notes ?? "");
@@ -276,9 +303,54 @@ function RecipeDetailContent({
   const [mustTryBusy, setMustTryBusy] = useState(false);
   const [reExtracting, setReExtracting] = useState(false);
 
+  // Upgrade Pack 4: Natural Flavor Booster & Zero-Waste Leftover Chain state
+  const [flavorBoostBusy, setFlavorBoostBusy] = useState(false);
+  const [flavorBoostResult, setFlavorBoostResult] = useState<BoostFlavorResult | null>(null);
+  const [showLeftovers, setShowLeftovers] = useState(false);
+
+  // Upgrade Pack 6: Creator tagging, Custom Cookbooks & Printable PDF Cookbook
+  const [creatorDraft, setCreatorDraft] = useState(getRecipeCreatorName(data) ?? "");
+  const [creatorSaving, setCreatorSaving] = useState(false);
+  const [creatorPopoverOpen, setCreatorPopoverOpen] = useState(false);
+  const [newCookbookTitle, setNewCookbookTitle] = useState("");
+  const [printModalOpen, setPrintModalOpen] = useState(false);
+  const [captionDialogOpen, setCaptionDialogOpen] = useState(false);
+
+  // Upgrade Pack 7: Smart Nutrition & Macro Calculator + Live Swap Recalculation
+  const [macroMode, setMacroMode] = useState<"scaled_batch" | "per_serving">("scaled_batch");
+  const [appliedSwaps, setAppliedSwaps] = useState<
+    Record<string, { displayText: string; canonicalName: string; originalText: string }>
+  >({});
+  const [swappedNutrition, setSwappedNutrition] = useState<NutritionEstimate | null>(null);
+  const [swapRecalcBusy, setSwapRecalcBusy] = useState(false);
+
+  const activeIngredients = data.recipe_ingredients.map((ing) => {
+    const swap = appliedSwaps[ing.id];
+    if (!swap) return ing;
+    return {
+      ...ing,
+      display_text: swap.displayText,
+      canonical_name: swap.canonicalName,
+    };
+  });
+  const activeSwapCount = Object.keys(appliedSwaps).length;
+  const activeNutrition = swappedNutrition ?? meta.nutrition ?? null;
+  const nutritionBreakdown = activeNutrition
+    ? calculateScaledNutrition(activeNutrition, scale)
+    : null;
+
   useEffect(() => {
     setNotesDraft(meta.journal?.notes ?? "");
   }, [data.id, meta.journal?.notes]);
+
+  useEffect(() => {
+    setCreatorDraft(getRecipeCreatorName(data) ?? "");
+  }, [data]);
+
+  useEffect(() => {
+    setAppliedSwaps({});
+    setSwappedNutrition(null);
+  }, [data.id]);
 
   const fetchNutrition = useCallback(async () => {
     if (data.recipe_ingredients.length === 0) return;
@@ -301,9 +373,13 @@ function RecipeDetailContent({
     }
   }, [data, invalidateRecipes, setNutritionBusy, setNutritionError]);
 
-  // Auto-calculate on-demand nutrition for existing recipes lacking stored macros
+  // Auto-calculate on-demand nutrition for recipes lacking stored macros or fiber/sugar fields
   useEffect(() => {
-    if (meta.nutrition || data.recipe_ingredients.length === 0) return;
+    const missingMetrics =
+      !meta.nutrition ||
+      meta.nutrition.fiber_g === undefined ||
+      meta.nutrition.sugar_g === undefined;
+    if (!missingMetrics || data.recipe_ingredients.length === 0) return;
     if (attemptedNutritionRef.current === data.id) return;
     attemptedNutritionRef.current = data.id;
     void fetchNutrition();
@@ -343,11 +419,11 @@ function RecipeDetailContent({
   }
 
   function handleAddToGroceryList() {
-    if (data.recipe_ingredients.length === 0) {
+    if (activeIngredients.length === 0) {
       toast.info("No extracted ingredients to add yet.");
       return;
     }
-    const res = addRecipeToShoppingList(data, scale);
+    const res = addRecipeToShoppingList({ ...data, recipe_ingredients: activeIngredients }, scale);
     if (res.addedCount > 0) {
       toast.success(
         `Added ${res.addedCount} ingredients (${scale}x) from "${data.title}" to Shopping List`,
@@ -385,6 +461,44 @@ function RecipeDetailContent({
       setSwapErrors((prev) => ({ ...prev, [ingId]: msg }));
     } finally {
       setSwapLoadingId(null);
+    }
+  }
+
+  async function handleApplySwapAndRecalculate(
+    ingId: string,
+    originalText: string,
+    sub: IngredientSubstituteOption,
+  ) {
+    const swapDisplayText = sub.ratio ? `${sub.name} (${sub.ratio})` : sub.name;
+    const nextSwaps = {
+      ...appliedSwaps,
+      [ingId]: {
+        displayText: swapDisplayText,
+        canonicalName: sub.name.toLowerCase(),
+        originalText,
+      },
+    };
+    setAppliedSwaps(nextSwaps);
+
+    const updatedIngredientLines = data.recipe_ingredients.map((item) =>
+      nextSwaps[item.id] ? nextSwaps[item.id]!.displayText : item.display_text,
+    );
+
+    setSwapRecalcBusy(true);
+    try {
+      const est = await estimateRecipeNutritionFn({
+        data: {
+          title: data.title,
+          ingredients: updatedIngredientLines,
+          ...(activeNutrition?.servings ? { servingsHint: activeNutrition.servings } : {}),
+        },
+      });
+      setSwappedNutrition(est);
+      toast.success(`Swapped in ${sub.name} & updated nutrition macros!`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Swapped ingredient; macro refresh failed.");
+    } finally {
+      setSwapRecalcBusy(false);
     }
   }
 
@@ -426,6 +540,26 @@ function RecipeDetailContent({
       toast.error(msg);
     } finally {
       setPairingsBusy(false);
+    }
+  }
+
+  async function handleBoostFlavorNaturally() {
+    setFlavorBoostBusy(true);
+    try {
+      const res = await boostFlavorNaturallyFn({
+        data: {
+          title: data.title,
+          cuisine: data.cuisine,
+          flavorProfile: data.flavor_profile ?? "",
+          ingredients: data.recipe_ingredients.map((i) => i.display_text),
+          instructions: steps,
+        },
+      });
+      setFlavorBoostResult(res);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not generate flavor upgrades.");
+    } finally {
+      setFlavorBoostBusy(false);
     }
   }
 
@@ -477,6 +611,7 @@ function RecipeDetailContent({
           url: data.source_url,
           hintTitle: data.title,
           forceDeepVideo: true,
+          allowSearchFallback: true,
         },
       });
       if (!res.ok) {
@@ -520,15 +655,50 @@ function RecipeDetailContent({
   const isCooked = meta.journal?.cooked ?? false;
   const isMustTry = Boolean(meta.mustTry);
   const currentRating = meta.journal?.rating ?? null;
-  const isNeedsReview = needsRecipeReview(data);
+  const isQuickLink = isQuickLinkRecipe(data);
+  const quickLinkInfo = isQuickLink ? getQuickLinkCardDetails(data) : null;
+  const isNeedsReview = !isQuickLink && needsRecipeReview(data);
+  const sensoryBadges = deriveSensoryFlavorBadges(data);
+  const cleanupLabel = getLowCleanupEffortLabel(data);
+  const creatorName = getRecipeCreatorName(data);
+  const similarVersions = findSimilarVersionsForRecipe(data, vaultRecipes);
+  const memberCookbookCount = cookbooks.filter((cb) => cb.recipeIds.includes(data.id)).length;
+  const leftoverMatches = showLeftovers ? findZeroWasteLeftoverMatches(data, vaultRecipes, 3) : [];
+
+  async function handleSaveCreator(e: React.FormEvent) {
+    e.preventDefault();
+    if (creatorSaving) return;
+    setCreatorSaving(true);
+    try {
+      await saveRecipeCreatorName(data, creatorDraft.trim() || null);
+      invalidateRecipes();
+      setCreatorPopoverOpen(false);
+      toast.success(
+        creatorDraft.trim() ? `Saved creator "${creatorDraft.trim()}"` : "Cleared creator name",
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save creator name.");
+    } finally {
+      setCreatorSaving(false);
+    }
+  }
 
   return (
     <div className="min-h-screen pb-24">
-      <div className="relative h-72 overflow-hidden bg-muted sm:h-96">
+      <div
+        className={cn(
+          "relative h-72 overflow-hidden sm:h-96",
+          isQuickLink && !data.thumbnail_url
+            ? data.platform === "pinterest"
+              ? "bg-gradient-to-br from-[#BD081C] via-[#9E0B22] to-[#4A0510]"
+              : "bg-gradient-to-br from-[#833AB4] via-[#E1306C] to-[#F77737]"
+            : "bg-muted",
+        )}
+      >
         {data.thumbnail_url && (
           <img
             src={data.thumbnail_url}
-            alt={data.title}
+            alt={quickLinkInfo ? quickLinkInfo.displayTitle : data.title}
             referrerPolicy="no-referrer"
             className="size-full object-cover"
           />
@@ -541,7 +711,7 @@ function RecipeDetailContent({
           >
             <ArrowLeft className="size-4" /> Vault
           </Link>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <Button
               type="button"
               size="sm"
@@ -554,6 +724,104 @@ function RecipeDetailContent({
               <Flame className={cn("size-3.5", isMustTry && "fill-current")} />
               {isMustTry ? "Must-Try" : "Queue"}
             </Button>
+
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  className="rounded-full bg-card/95 text-foreground shadow-card hover:bg-card whitespace-nowrap"
+                >
+                  <BookMarked className="size-3.5 text-primary" />
+                  <span>
+                    {memberCookbookCount > 0
+                      ? `Cookbooks (${memberCookbookCount})`
+                      : "Save to Cookbook"}
+                  </span>
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-72 space-y-3 p-4">
+                <div>
+                  <div className="text-xs font-semibold uppercase tracking-wider text-accent">
+                    Custom Cookbooks
+                  </div>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    Add this recipe to any playlist for easy browsing and PDF printing.
+                  </p>
+                </div>
+
+                {cookbooks.length > 0 && (
+                  <div className="max-h-44 space-y-1.5 overflow-y-auto">
+                    {cookbooks.map((cb) => {
+                      const inBook = cb.recipeIds.includes(data.id);
+                      return (
+                        <label
+                          key={cb.id}
+                          className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition hover:bg-secondary/45"
+                        >
+                          <span className="flex items-center gap-2 truncate">
+                            <Checkbox
+                              checked={inBook}
+                              onCheckedChange={() => {
+                                const added = toggleRecipeInCookbook(cb.id, data.id);
+                                toast.success(
+                                  added ? `Added to "${cb.name}"` : `Removed from "${cb.name}"`,
+                                );
+                              }}
+                            />
+                            <span className="truncate font-medium">{cb.name}</span>
+                          </span>
+                          <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                            {cb.recipeIds.length}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!newCookbookTitle.trim()) return;
+                    const created = createCookbook({
+                      name: newCookbookTitle,
+                      recipeIds: [data.id],
+                    });
+                    setNewCookbookTitle("");
+                    toast.success(`Created "${created.name}" and added this recipe!`);
+                  }}
+                  className="flex gap-1.5 border-t pt-2.5"
+                >
+                  <Input
+                    value={newCookbookTitle}
+                    onChange={(e) => setNewCookbookTitle(e.target.value)}
+                    placeholder="New cookbook name…"
+                    className="h-8 text-xs"
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    className="h-8 shrink-0 rounded-full px-2.5 text-xs"
+                  >
+                    <Plus className="size-3.5" /> Add
+                  </Button>
+                </form>
+              </PopoverContent>
+            </Popover>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={() => setPrintModalOpen(true)}
+              className="rounded-full bg-card/95 text-foreground shadow-card hover:bg-card whitespace-nowrap"
+            >
+              <Printer className="size-3.5" />
+              <span className="hidden sm:inline">Print / PDF</span>
+            </Button>
+
             <Button
               type="button"
               size="sm"
@@ -562,16 +830,19 @@ function RecipeDetailContent({
               className="rounded-full bg-card/95 text-foreground shadow-card hover:bg-card whitespace-nowrap"
             >
               <Share2 className="size-3.5" />
-              Share Recipe
+              <span className="hidden sm:inline">Share Recipe</span>
             </Button>
             <ShoppingListDrawer />
+            <ThemeToggle />
           </div>
         </div>
       </div>
 
       <main className="relative mx-auto -mt-24 max-w-4xl px-4 sm:px-6">
         <PlatformBadge platform={data.platform} />
-        <h1 className="mt-3 text-4xl font-semibold sm:text-5xl">{data.title}</h1>
+        <h1 className="mt-3 text-4xl font-semibold sm:text-5xl">
+          {quickLinkInfo ? quickLinkInfo.displayTitle : data.title}
+        </h1>
         <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
           {data.cuisine.length > 0 && (
             <span className="font-medium text-accent">{data.cuisine.join(" · ")}</span>
@@ -579,6 +850,7 @@ function RecipeDetailContent({
           {data.dietary_tags.length > 0 && (
             <span className="text-primary">{data.dietary_tags.join(" · ")}</span>
           )}
+          {cleanupLabel && <span className="font-medium text-accent">{cleanupLabel}</span>}
           {data.prep_time_minutes != null && (
             <span className="flex items-center gap-1 text-muted-foreground tabular-nums">
               <Clock className="size-4" />
@@ -591,37 +863,222 @@ function RecipeDetailContent({
               {data.difficulty}
             </span>
           )}
+          <div className="flex items-center gap-1 text-muted-foreground">
+            <UserRound className="size-4 text-primary/75" />
+            {creatorName ? (
+              <Link
+                to="/vault"
+                search={{ creator: creatorName }}
+                className="font-medium text-foreground hover:text-primary hover:underline"
+              >
+                by {creatorName}
+              </Link>
+            ) : (
+              <span className="text-xs text-muted-foreground">Creator unknown</span>
+            )}
+            <Popover open={creatorPopoverOpen} onOpenChange={setCreatorPopoverOpen}>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  className="ml-0.5 rounded p-1 text-muted-foreground transition hover:bg-secondary hover:text-foreground"
+                  title={creatorName ? "Edit creator name" : "Tag creator / channel"}
+                >
+                  <Pencil className="size-3" />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent align="start" className="w-64 p-3">
+                <form onSubmit={handleSaveCreator} className="space-y-2">
+                  <div className="text-xs font-semibold text-foreground">
+                    Creator / Channel Handle
+                  </div>
+                  <Input
+                    value={creatorDraft}
+                    onChange={(e) => setCreatorDraft(e.target.value)}
+                    placeholder="e.g. @chef_handle or Channel Name"
+                    className="h-8 text-xs"
+                  />
+                  <div className="flex justify-end gap-1.5">
+                    <Button
+                      type="submit"
+                      size="sm"
+                      disabled={creatorSaving}
+                      className="h-7 rounded-full px-3 text-xs"
+                    >
+                      {creatorSaving ? "Saving…" : "Save"}
+                    </Button>
+                  </div>
+                </form>
+              </PopoverContent>
+            </Popover>
+          </div>
         </div>
         {data.flavor_profile && (
           <p className="mt-3 font-display text-lg italic text-muted-foreground">
             {data.flavor_profile}
           </p>
         )}
+        {sensoryBadges.length > 0 && (
+          <div className="mt-1.5 text-xs font-semibold uppercase tracking-wider text-primary">
+            Flavor Profile: {sensoryBadges.join(" · ")}
+          </div>
+        )}
 
-        {/* Per-Serving Macros Header Bar & Healthier Twist CTA */}
-        <section className="mt-5 flex flex-wrap items-center justify-between gap-4 rounded-2xl border bg-card p-4 shadow-card">
-          {meta.nutrition ? (
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-              <div className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-                Est. Per Serving
-                <span className="ml-1.5 font-normal lowercase">
-                  ({meta.nutrition.servings} servings)
-                </span>
+        {/* Smart Nutrition & Macro Calculator + Action Bar */}
+        <section className="mt-5 space-y-4 rounded-2xl border bg-card p-4 shadow-card sm:p-5">
+          {nutritionBreakdown ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Smart Macro Calculator
+                  </span>
+                  {activeSwapCount > 0 && (
+                    <span className="rounded bg-terracotta-soft px-2 py-0.5 text-[11px] font-semibold text-primary">
+                      Recalculated for {activeSwapCount} swap{activeSwapCount === 1 ? "" : "s"}
+                    </span>
+                  )}
+                  {(nutritionBusy || swapRecalcBusy) && (
+                    <Loader2 className="size-3.5 animate-spin text-primary" />
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    className="inline-flex items-center rounded-lg bg-secondary/70 p-0.5"
+                    role="group"
+                    aria-label="Nutrition macro view mode"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setMacroMode("scaled_batch")}
+                      className={cn(
+                        "rounded-md px-2.5 py-1 text-[11px] font-semibold transition tabular-nums whitespace-nowrap",
+                        macroMode === "scaled_batch"
+                          ? "bg-card text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {scale !== 1
+                        ? `Scaled ${scale}x (${nutritionBreakdown.scaledServings} srv)`
+                        : `Whole Dish (${nutritionBreakdown.scaledServings} srv)`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMacroMode("per_serving")}
+                      className={cn(
+                        "rounded-md px-2.5 py-1 text-[11px] font-semibold transition tabular-nums whitespace-nowrap",
+                        macroMode === "per_serving"
+                          ? "bg-card text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Per 1 Serving
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void fetchNutrition()}
+                    disabled={nutritionBusy || swapRecalcBusy}
+                    title="Recalculate nutrition estimate"
+                    className="rounded-full p-1.5 text-muted-foreground transition hover:bg-secondary hover:text-foreground disabled:opacity-50"
+                  >
+                    <RefreshCw className={cn("size-3.5", nutritionBusy && "animate-spin")} />
+                  </button>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-4 text-sm font-semibold tabular-nums">
-                <span>{meta.nutrition.calories} kcal</span>
-                <span className="text-muted-foreground">·</span>
-                <span className="text-accent">{meta.nutrition.protein_g}g Protein</span>
-                <span className="text-muted-foreground">·</span>
-                <span>{meta.nutrition.carbs_g}g Carbs</span>
-                <span className="text-muted-foreground">·</span>
-                <span>{meta.nutrition.fat_g}g Fat</span>
+
+              {(() => {
+                const shownMacros =
+                  macroMode === "per_serving"
+                    ? nutritionBreakdown.perServing
+                    : nutritionBreakdown.totalRecipe;
+                return (
+                  <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                    <div className="rounded-xl border bg-secondary/35 px-3 py-2 tabular-nums">
+                      <div className="text-[11px] font-medium text-muted-foreground">Calories</div>
+                      <div className="mt-0.5 text-base font-bold text-foreground">
+                        {shownMacros.calories} <span className="text-xs font-normal">kcal</span>
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-accent/30 bg-sage-soft/50 px-3 py-2 tabular-nums">
+                      <div className="text-[11px] font-medium text-accent">Protein</div>
+                      <div className="mt-0.5 text-base font-bold text-accent">
+                        {shownMacros.protein_g}g
+                      </div>
+                    </div>
+                    <div className="rounded-xl border bg-secondary/35 px-3 py-2 tabular-nums">
+                      <div className="text-[11px] font-medium text-muted-foreground">Carbs</div>
+                      <div className="mt-0.5 text-base font-bold text-foreground">
+                        {shownMacros.carbs_g}g
+                      </div>
+                    </div>
+                    <div className="rounded-xl border bg-secondary/35 px-3 py-2 tabular-nums">
+                      <div className="text-[11px] font-medium text-muted-foreground">Fat</div>
+                      <div className="mt-0.5 text-base font-bold text-foreground">
+                        {shownMacros.fat_g}g
+                      </div>
+                    </div>
+                    <div className="rounded-xl border bg-secondary/35 px-3 py-2 tabular-nums">
+                      <div className="text-[11px] font-medium text-muted-foreground">Fiber</div>
+                      <div className="mt-0.5 text-base font-bold text-foreground">
+                        {shownMacros.fiber_g}g
+                      </div>
+                    </div>
+                    <div className="rounded-xl border bg-secondary/35 px-3 py-2 tabular-nums">
+                      <div className="text-[11px] font-medium text-muted-foreground">Sugar</div>
+                      <div className="mt-0.5 text-base font-bold text-foreground">
+                        {shownMacros.sugar_g}g
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Visual Macro-Split Bar */}
+              <div className="space-y-1.5">
+                <div className="flex h-2 w-full overflow-hidden rounded-full bg-secondary">
+                  <div
+                    className="h-full bg-accent transition-all"
+                    style={{ width: `${nutritionBreakdown.macroSplitPct.proteinPct}%` }}
+                    title={`Protein: ${nutritionBreakdown.macroSplitPct.proteinPct}%`}
+                  />
+                  <div
+                    className="h-full bg-primary transition-all"
+                    style={{ width: `${nutritionBreakdown.macroSplitPct.carbsPct}%` }}
+                    title={`Carbs: ${nutritionBreakdown.macroSplitPct.carbsPct}%`}
+                  />
+                  <div
+                    className="h-full bg-amber-500 transition-all"
+                    style={{ width: `${nutritionBreakdown.macroSplitPct.fatPct}%` }}
+                    title={`Fat: ${nutritionBreakdown.macroSplitPct.fatPct}%`}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="inline-flex items-center gap-1 font-medium text-accent">
+                      <span className="size-2 rounded-full bg-accent" />
+                      Protein {nutritionBreakdown.macroSplitPct.proteinPct}%
+                    </span>
+                    <span className="inline-flex items-center gap-1 font-medium text-primary">
+                      <span className="size-2 rounded-full bg-primary" />
+                      Carbs {nutritionBreakdown.macroSplitPct.carbsPct}%
+                    </span>
+                    <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-300">
+                      <span className="size-2 rounded-full bg-amber-500" />
+                      Fat {nutritionBreakdown.macroSplitPct.fatPct}%
+                    </span>
+                  </div>
+                  <span>
+                    Per serving: {nutritionBreakdown.perServing.calories} kcal ·{" "}
+                    {nutritionBreakdown.perServing.protein_g}g P
+                  </span>
+                </div>
               </div>
             </div>
           ) : nutritionBusy ? (
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <Loader2 className="size-3.5 animate-spin text-primary" />
-              <span>Calculating estimated per-serving macros with Gemini AI…</span>
+              <span>Calculating estimated nutrition macros with Gemini AI…</span>
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -666,7 +1123,7 @@ function RecipeDetailContent({
               size="sm"
               disabled={pairingsBusy}
               onClick={() => void handleSuggestPairings()}
-              className="shrink-0 rounded-full border-primary/35 bg-terracotta-soft/55 text-primary hover:bg-terracotta-soft"
+              className="shrink-0 rounded-full border-primary/35 bg-terracotta-soft/55 text-primary hover:bg-terracotta-soft whitespace-nowrap"
             >
               {pairingsBusy ? (
                 <>
@@ -680,8 +1137,119 @@ function RecipeDetailContent({
                 </>
               )}
             </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={flavorBoostBusy}
+              onClick={() => void handleBoostFlavorNaturally()}
+              className="shrink-0 rounded-full border-accent/35 bg-card text-foreground hover:border-accent hover:bg-sage-soft/60 whitespace-nowrap"
+            >
+              {flavorBoostBusy ? (
+                <>
+                  <Loader2 className="size-3.5 animate-spin" />
+                  Boosting…
+                </>
+              ) : (
+                <>
+                  <Leaf className="size-3.5 text-accent" />
+                  Boost Flavor Naturally
+                </>
+              )}
+            </Button>
+
+            <Button
+              type="button"
+              variant={showLeftovers ? "default" : "outline"}
+              size="sm"
+              onClick={() => setShowLeftovers((prev) => !prev)}
+              className="shrink-0 rounded-full whitespace-nowrap"
+            >
+              <Recycle className="size-3.5" />
+              Use Leftover Ingredients
+            </Button>
+
+            {similarVersions.length > 0 && (
+              <CompareVersionsDialog
+                recipes={vaultRecipes}
+                preselectedRecipes={[data, ...similarVersions]}
+                triggerLabel={`⚖️ Compare Versions (${similarVersions.length + 1})`}
+                compact
+              />
+            )}
           </div>
         </section>
+
+        {isQuickLink && (
+          <section className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4 shadow-card">
+            <div className="space-y-1 text-sm">
+              <div className="font-semibold text-foreground">
+                {quickLinkInfo?.headerLabel ?? "Saved Link / Needs Caption"}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Instagram blocked automatic extraction for this post, so your link &amp; collection
+                tags were safely saved here.
+              </p>
+              {data.cuisine.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1 text-[11px] font-medium text-accent">
+                  {data.cuisine.map((tag) => (
+                    <span
+                      key={tag}
+                      className="rounded-md border border-accent/25 bg-card/80 px-2 py-0.5"
+                    >
+                      #{tag}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={safeSourceUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border bg-card px-3 text-xs font-medium text-foreground transition hover:border-primary/40 hover:text-primary whitespace-nowrap"
+              >
+                <ExternalLink className="size-3.5" />
+                Open on {data.platform === "pinterest" ? "Pinterest" : "Instagram"}
+              </a>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setCaptionDialogOpen(true)}
+                className="shrink-0 rounded-full whitespace-nowrap"
+              >
+                <Camera className="size-3.5" />✨ Paste Caption / Screenshot
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={reExtracting}
+                onClick={() => void handleDeepReExtract()}
+                className="shrink-0 rounded-full bg-card whitespace-nowrap"
+              >
+                {reExtracting ? (
+                  <>
+                    <Loader2 className="size-3.5 animate-spin" />
+                    Retrying…
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="size-3.5" />
+                    Retry Auto-Extract
+                  </>
+                )}
+              </Button>
+            </div>
+            <CompleteCaptionDialog
+              recipe={data}
+              open={captionDialogOpen}
+              onOpenChange={setCaptionDialogOpen}
+            />
+          </section>
+        )}
 
         {isNeedsReview && (
           <section className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-terracotta-soft/50 p-4 shadow-card">
@@ -822,13 +1390,115 @@ function RecipeDetailContent({
           </section>
         )}
 
+        {flavorBoostResult && (
+          <section className="mt-4 rounded-2xl border border-accent/30 bg-sage-soft/45 p-5 shadow-card">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold uppercase tracking-wider text-accent">
+                  Natural Punch Upgrades (Low Sugar &amp; Low Sodium)
+                </div>
+                <h3 className="mt-1 text-xl font-semibold text-foreground">
+                  {flavorBoostResult.headline}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFlavorBoostResult(null)}
+                className="rounded-full p-1 text-muted-foreground hover:bg-card hover:text-foreground"
+                aria-label="Close flavor upgrades"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 grid gap-3 sm:grid-cols-2">
+              {flavorBoostResult.upgrades.map((up, idx) => (
+                <div key={idx} className="rounded-xl border bg-card p-3.5 text-sm">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span className="font-semibold text-foreground">{up.booster}</span>
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-accent">
+                      {up.category}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-xs font-medium text-primary">Add: {up.whenToAdd}</div>
+                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{up.effect}</p>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {showLeftovers && (
+          <section className="mt-4 rounded-2xl border border-primary/25 bg-card p-5 shadow-card">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold uppercase tracking-wider text-primary">
+                  Zero-Waste Leftover Chain
+                </div>
+                <h3 className="mt-1 text-xl font-semibold text-foreground">
+                  Cook Next With Remaining Perishables
+                </h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Top dishes from your vault sharing fresh produce, dairy, or proteins with this
+                  recipe.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLeftovers(false)}
+                className="rounded-full p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                aria-label="Close leftover chain"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+
+            {leftoverMatches.length === 0 ? (
+              <p className="mt-4 rounded-xl border border-dashed p-4 text-sm text-muted-foreground">
+                No other recipes in your vault currently share overlapping perishable ingredients
+                with this dish.
+              </p>
+            ) : (
+              <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                {leftoverMatches.map((match) => (
+                  <Link
+                    key={match.recipe.id}
+                    to="/recipes/$id"
+                    params={{ id: match.recipe.id }}
+                    className="group flex flex-col justify-between rounded-xl border bg-secondary/25 p-3.5 transition hover:border-primary/45 hover:bg-terracotta-soft/35"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-semibold uppercase tracking-wider text-accent">
+                        <span>{match.recipe.cuisine[0] ?? match.recipe.platform}</span>
+                        {match.recipe.prep_time_minutes != null && (
+                          <span className="text-muted-foreground tabular-nums">
+                            {match.recipe.prep_time_minutes}m
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-sm font-semibold leading-snug text-foreground group-hover:text-primary">
+                        {match.recipe.title}
+                      </div>
+                    </div>
+
+                    <div className="mt-3 border-t pt-2 text-xs text-muted-foreground">
+                      <span className="font-semibold text-primary">Reuses: </span>
+                      {match.sharedPerishables.join(" · ")}
+                    </div>
+                  </Link>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
         {/* Hands-Free Cooking Mode Focus View */}
         {cooking && steps.length > 0 && (
           <div className="mt-6">
             <HandsFreeCookingView
               title={data.title}
               steps={steps}
-              ingredients={data.recipe_ingredients}
+              ingredients={activeIngredients}
               scale={scale}
               onStartTimer={startStepTimer}
               onExit={() => setCooking(false)}
@@ -911,9 +1581,23 @@ function RecipeDetailContent({
           <div className="space-y-6">
             <section className="h-fit rounded-2xl border bg-card p-6 shadow-card">
               <div className="mb-4 flex items-baseline justify-between gap-2">
-                <h2 className="text-2xl font-semibold">Ingredients</h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-2xl font-semibold">Ingredients</h2>
+                  {activeSwapCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppliedSwaps({});
+                        setSwappedNutrition(null);
+                      }}
+                      className="text-xs font-medium text-primary hover:underline"
+                    >
+                      Reset {activeSwapCount} swap{activeSwapCount === 1 ? "" : "s"}
+                    </button>
+                  )}
+                </div>
                 <span className="text-xs text-muted-foreground tabular-nums">
-                  {checked.size}/{data.recipe_ingredients.length}
+                  {checked.size}/{activeIngredients.length}
                 </span>
               </div>
 
@@ -945,10 +1629,11 @@ function RecipeDetailContent({
                 </div>
               </div>
 
-              {data.recipe_ingredients.length ? (
+              {activeIngredients.length ? (
                 <ul className="space-y-3">
-                  {data.recipe_ingredients.map((i) => {
+                  {activeIngredients.map((i) => {
                     const scaledText = scaleIngredientText(i.display_text, scale);
+                    const isSwapped = Boolean(appliedSwaps[i.id]);
                     const cachedSwaps = swapCache[i.id];
                     const swapErr = swapErrors[i.id];
                     const loadingSwap = swapLoadingId === i.id;
@@ -965,9 +1650,15 @@ function RecipeDetailContent({
                             className={cn(
                               "text-sm transition",
                               checked.has(i.id) && "text-muted-foreground line-through",
+                              isSwapped && "font-medium text-accent",
                             )}
                           >
                             {scaledText}
+                            {isSwapped && (
+                              <span className="ml-1.5 text-[11px] font-semibold uppercase tracking-wider text-primary">
+                                (Swapped)
+                              </span>
+                            )}
                           </span>
                         </label>
 
@@ -1011,7 +1702,7 @@ function RecipeDetailContent({
                                 {cachedSwaps.map((sub, idx) => (
                                   <li
                                     key={idx}
-                                    className="rounded-lg bg-secondary/50 p-2.5 text-xs"
+                                    className="space-y-1.5 rounded-lg bg-secondary/50 p-2.5 text-xs"
                                   >
                                     <div className="flex items-baseline justify-between gap-2">
                                       <span className="font-semibold text-foreground">
@@ -1019,7 +1710,28 @@ function RecipeDetailContent({
                                       </span>
                                       <span className="font-medium text-primary">{sub.ratio}</span>
                                     </div>
-                                    <p className="mt-1 text-muted-foreground">{sub.note}</p>
+                                    <p className="text-muted-foreground">{sub.note}</p>
+                                    <button
+                                      type="button"
+                                      disabled={swapRecalcBusy}
+                                      onClick={() =>
+                                        void handleApplySwapAndRecalculate(
+                                          i.id,
+                                          i.display_text,
+                                          sub,
+                                        )
+                                      }
+                                      className="inline-flex w-full items-center justify-center gap-1 rounded-md border border-primary/35 bg-card px-2 py-1 text-[11px] font-semibold text-primary transition hover:bg-primary hover:text-primary-foreground disabled:opacity-50"
+                                    >
+                                      {swapRecalcBusy ? (
+                                        <>
+                                          <Loader2 className="size-3 animate-spin" />
+                                          Recalculating Macros…
+                                        </>
+                                      ) : (
+                                        "Apply Swap & Recalculate Macros"
+                                      )}
+                                    </button>
                                   </li>
                                 ))}
                               </ul>
@@ -1164,46 +1876,59 @@ function RecipeDetailContent({
             {steps.length ? (
               <ol className="space-y-4">
                 {steps.map((s, idx) => {
-                  const segments = parseStepWithInlineMeasurements(
-                    s,
-                    data.recipe_ingredients,
-                    scale,
-                  );
+                  const { segments, cues } = parseCookingStepSegments(s, activeIngredients, scale);
                   return (
                     <li key={idx} className="flex gap-4 rounded-2xl border bg-card p-4">
                       <span className="grid size-8 shrink-0 place-items-center rounded-full bg-primary font-display text-sm font-semibold text-primary-foreground tabular-nums">
                         {idx + 1}
                       </span>
-                      <p className="pt-1 text-base leading-relaxed">
-                        {segments.map((seg, segIdx) =>
-                          seg.type === "time" && seg.seconds ? (
-                            <button
-                              key={segIdx}
-                              type="button"
-                              onClick={() => startStepTimer(idx, seg.text, seg.seconds!)}
-                              className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-primary/35 bg-terracotta-soft/75 px-1.5 py-0.5 font-medium text-primary transition hover:bg-primary hover:text-primary-foreground"
-                              title={`Start countdown timer for ${seg.text}`}
-                            >
-                              <Timer className="size-3.5 shrink-0" />
-                              <span>{seg.text}</span>
-                            </button>
-                          ) : seg.type === "measurement" ? (
-                            <span
-                              key={segIdx}
-                              className="mx-0.5 inline-block rounded bg-terracotta-soft/70 px-1.5 py-0.5 font-bold text-primary"
-                            >
-                              {seg.text}
-                              {seg.amountHint && (
-                                <span className="ml-1 font-semibold text-foreground/80">
-                                  ({seg.amountHint})
-                                </span>
-                              )}
-                            </span>
-                          ) : (
-                            <span key={segIdx}>{seg.text}</span>
-                          ),
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <p className="pt-1 text-base leading-relaxed">
+                          {segments.map((seg, segIdx) =>
+                            seg.type === "time" && seg.seconds ? (
+                              <button
+                                key={segIdx}
+                                type="button"
+                                onClick={() => startStepTimer(idx, seg.text, seg.seconds!)}
+                                className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-primary/35 bg-terracotta-soft/75 px-1.5 py-0.5 font-medium text-primary transition hover:bg-primary hover:text-primary-foreground"
+                                title={`Start countdown timer for ${seg.text}`}
+                              >
+                                <Timer className="size-3.5 shrink-0" />
+                                <span>{seg.text}</span>
+                              </button>
+                            ) : seg.type === "measurement" ? (
+                              <span
+                                key={segIdx}
+                                className="mx-0.5 inline-block rounded bg-terracotta-soft/70 px-1.5 py-0.5 font-bold text-primary"
+                              >
+                                {seg.text}
+                                {seg.amountHint && (
+                                  <span className="ml-1 font-semibold text-foreground/80">
+                                    ({seg.amountHint})
+                                  </span>
+                                )}
+                              </span>
+                            ) : seg.type === "cue" ? (
+                              <span
+                                key={segIdx}
+                                className="mx-0.5 inline-flex items-baseline gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-900 dark:text-amber-200"
+                                title="Chef's Visual Doneness Cue"
+                              >
+                                <Eye className="size-3.5 shrink-0 self-center text-amber-700 dark:text-amber-300" />
+                                <span>{seg.text}</span>
+                              </span>
+                            ) : (
+                              <span key={segIdx}>{seg.text}</span>
+                            ),
+                          )}
+                        </p>
+                        {cues.length > 0 && (
+                          <div className="inline-flex flex-wrap items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+                            <Eye className="size-3 shrink-0 text-amber-700 dark:text-amber-300" />
+                            <span>Chef&apos;s Visual Cue: {cues.join(" · ")}</span>
+                          </div>
                         )}
-                      </p>
+                      </div>
                     </li>
                   );
                 })}
@@ -1218,6 +1943,14 @@ function RecipeDetailContent({
       </main>
 
       <CookingTimersBar timers={timers} setTimers={setTimers} />
+
+      <PrintableCookbookModal
+        open={printModalOpen}
+        onOpenChange={setPrintModalOpen}
+        title={data.title}
+        subtitle={creatorName ? `By ${creatorName}` : data.cuisine.join(" · ") || undefined}
+        recipes={[data]}
+      />
     </div>
   );
 }

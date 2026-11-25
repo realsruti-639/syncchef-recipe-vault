@@ -12,6 +12,15 @@ import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
+import { isBrowserOnline } from "../lib/offline-store";
+import {
+  flushOfflineQueue,
+  registerOfflineServiceWorker,
+  syncActiveGeminiModelToCache,
+} from "../lib/offline-sync";
+import { applyThemeToDom, readStoredTheme } from "../lib/theme";
+import { SyncQueueProvider } from "@/contexts/SyncQueueContext";
+import { GlobalSyncFloatingBar } from "@/components/GlobalSyncFloatingBar";
 import { Toaster } from "@/components/ui/sonner";
 import { supabase } from "@/integrations/supabase/client";
 
@@ -135,6 +144,24 @@ function RootComponent() {
   const { queryClient } = Route.useRouteContext();
   const router = useRouter();
   useEffect(() => {
+    applyThemeToDom(readStoredTheme());
+  }, []);
+  useEffect(() => {
+    void registerOfflineServiceWorker();
+    void syncActiveGeminiModelToCache();
+    if (isBrowserOnline()) {
+      void flushOfflineQueue(queryClient, { silent: true });
+    }
+    const handleOnline = () => {
+      void syncActiveGeminiModelToCache();
+      void flushOfflineQueue(queryClient);
+    };
+    window.addEventListener("online", handleOnline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+    };
+  }, [queryClient]);
+  useEffect(() => {
     const { data } = supabase.auth.onAuthStateChange((event) => {
       if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
       router.invalidate();
@@ -145,8 +172,11 @@ function RootComponent() {
 
   return (
     <QueryClientProvider client={queryClient}>
-      {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
-      <Outlet />
+      <SyncQueueProvider>
+        {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
+        <Outlet />
+        <GlobalSyncFloatingBar />
+      </SyncQueueProvider>
       <Toaster />
     </QueryClientProvider>
   );

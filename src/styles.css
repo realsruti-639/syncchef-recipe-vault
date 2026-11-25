@@ -107,8 +107,35 @@
   --instagram: oklch(0.6 0.22 0);
   --youtube: oklch(0.58 0.22 27);
   --pinterest: oklch(0.52 0.2 20);
-  --shadow-card: 0 1px 2px oklch(0.216 0.006 56 / 6%), 0 12px 32px -16px oklch(0.216 0.006 56 / 18%);
+  --shadow-card:
+    0 1px 2px oklch(0.216 0.006 56 / 6%), 0 12px 32px -16px oklch(0.216 0.006 56 / 18%);
   --shadow-lift: 0 2px 4px oklch(0.216 0.006 56 / 6%), 0 24px 48px -20px oklch(0.62 0.16 38 / 30%);
+}
+
+.dark {
+  --background: oklch(0.165 0.015 46);
+  --foreground: oklch(0.94 0.014 82);
+  --card: oklch(0.215 0.016 46);
+  --card-foreground: oklch(0.94 0.014 82);
+  --popover: oklch(0.215 0.016 46);
+  --popover-foreground: oklch(0.94 0.014 82);
+  --primary: oklch(0.67 0.16 38);
+  --primary-foreground: oklch(0.985 0.005 85);
+  --secondary: oklch(0.27 0.018 48);
+  --secondary-foreground: oklch(0.93 0.014 82);
+  --muted: oklch(0.255 0.015 48);
+  --muted-foreground: oklch(0.74 0.016 74);
+  --accent: oklch(0.67 0.095 150);
+  --accent-foreground: oklch(0.16 0.015 150);
+  --sage-soft: oklch(0.275 0.045 150);
+  --terracotta-soft: oklch(0.285 0.06 38);
+  --destructive: oklch(0.62 0.21 27);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(0.32 0.016 50);
+  --input: oklch(0.32 0.016 50);
+  --ring: oklch(0.67 0.16 38);
+  --shadow-card: 0 1px 2px oklch(0 0 0 / 28%), 0 14px 34px -16px oklch(0 0 0 / 48%);
+  --shadow-lift: 0 4px 10px oklch(0 0 0 / 34%), 0 26px 48px -18px oklch(0.67 0.16 38 / 28%);
 }
 
 @layer base {
@@ -121,5 +148,33 @@
     color: var(--color-foreground);
     font-family: var(--font-sans);
   }
-  h1, h2, h3 { font-family: var(--font-display); letter-spacing: -0.02em; }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    letter-spacing: -0.02em;
+  }
+}
+
+@media print {
+  @page {
+    margin: 14mm;
+  }
+
+  body.syncchef-printing {
+    background: #ffffff !important;
+    color: #221914 !important;
+  }
+
+  body.syncchef-printing > *:not(#printable-cookbook-print-host) {
+    display: none !important;
+  }
+
+  #printable-cookbook-print-host {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #221914 !important;
+  }
 }

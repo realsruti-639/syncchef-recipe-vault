@@ -19,6 +19,7 @@ export interface BulkParseResult {
   duplicateCount: number;
   links: ParsedImportLink[];
   boards: DetectedBoard[];
+  exportKind: "instagram" | "pinterest" | "generic";
 }
 
 const GENERIC_BOARD_HEADINGS = new Set([
@@ -35,6 +36,14 @@ const GENERIC_BOARD_HEADINGS = new Set([
   "bookmarks",
   "youtube",
   "instagram",
+  "collection",
+  "collections",
+  "dict",
+  "media",
+  "label_values",
+  "string_map_data",
+  "saved_saved_collections",
+  "saved_saved_media",
 ]);
 
 function cleanBoardLabel(raw: string | undefined | null): string | undefined {
@@ -98,7 +107,73 @@ export function resolveImportCandidateUrl(rawInput: string): string | null {
   return null;
 }
 
+const YT_SHORT_FAST_RE = /(?:youtu\.be\/|youtube\.com\/(?:shorts|embed)\/)([A-Za-z0-9_-]{6,20})/i;
+const YT_WATCH_FAST_RE = /[?&]v=([A-Za-z0-9_-]{6,20})/i;
+const PIN_NUMERIC_FAST_RE = /pinterest\.[^/]+\/pin\/(?:[^/?#]*--)?(\d{5,25})(?:[/?#]|$)/i;
+
+function fastExtractInstagramCode(
+  rawUrl: string,
+): { kind: "reel" | "p" | "tv"; code: string } | null {
+  let idx = rawUrl.indexOf("instagram.com/");
+  if (idx === -1) {
+    const lower = rawUrl.toLowerCase();
+    idx = lower.indexOf("instagram.com/");
+    if (idx === -1) return null;
+  }
+  const pos = idx + 14; // length of "instagram.com/"
+  const slice = rawUrl.slice(pos);
+  let kind: "reel" | "p" | "tv" | null = null;
+  let codeStart = 0;
+  if (slice.startsWith("reel/") || slice.startsWith("REEL/")) {
+    kind = "reel";
+    codeStart = 5;
+  } else if (slice.startsWith("reels/") || slice.startsWith("REELS/")) {
+    kind = "reel";
+    codeStart = 6;
+  } else if (slice.startsWith("p/") || slice.startsWith("P/")) {
+    kind = "p";
+    codeStart = 2;
+  } else if (slice.startsWith("tv/") || slice.startsWith("TV/")) {
+    kind = "tv";
+    codeStart = 3;
+  } else {
+    return null;
+  }
+
+  let codeEnd = codeStart;
+  const maxEnd = Math.min(slice.length, codeStart + 42);
+  while (codeEnd < maxEnd) {
+    const ch = slice.charCodeAt(codeEnd);
+    if (
+      (ch >= 65 && ch <= 90) ||
+      (ch >= 97 && ch <= 122) ||
+      (ch >= 48 && ch <= 57) ||
+      ch === 95 ||
+      ch === 45
+    ) {
+      codeEnd++;
+    } else if (ch === 47 || ch === 63 || ch === 35) {
+      break;
+    } else {
+      return null;
+    }
+  }
+  const len = codeEnd - codeStart;
+  if (len < 4 || len > 40) return null;
+  if (codeEnd < slice.length) {
+    const nextCh = slice.charCodeAt(codeEnd);
+    if (nextCh !== 47 && nextCh !== 63 && nextCh !== 35) return null;
+  }
+  return { kind, code: slice.slice(codeStart, codeEnd) };
+}
+
 export function extractYoutubeVideoId(rawUrl: string): string | null {
+  if (!rawUrl || (!rawUrl.includes("youtu") && !rawUrl.includes("YOUTU"))) return null;
+  const shortOrShortPath = rawUrl.match(YT_SHORT_FAST_RE);
+  if (shortOrShortPath?.[1]) return shortOrShortPath[1];
+  const watchMatch = rawUrl.match(YT_WATCH_FAST_RE);
+  if (watchMatch?.[1]) return watchMatch[1];
+
   try {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase();
@@ -107,11 +182,7 @@ export function extractYoutubeVideoId(rawUrl: string): string | null {
       return id && /^[A-Za-z0-9_-]{6,20}$/.test(id) ? id : null;
     }
     if (host.includes("youtube.com")) {
-      if (u.pathname.startsWith("/shorts/")) {
-        const id = u.pathname.split("/")[2];
-        return id && /^[A-Za-z0-9_-]{6,20}$/.test(id) ? id : null;
-      }
-      if (u.pathname.startsWith("/embed/")) {
+      if (u.pathname.startsWith("/shorts/") || u.pathname.startsWith("/embed/")) {
         const id = u.pathname.split("/")[2];
         return id && /^[A-Za-z0-9_-]{6,20}$/.test(id) ? id : null;
       }
@@ -138,6 +209,10 @@ export function extractYoutubePlaylistId(rawUrl: string): string | null {
 export function extractInstagramCode(
   rawUrl: string,
 ): { kind: "reel" | "p" | "tv"; code: string } | null {
+  if (!rawUrl) return null;
+  const fast = fastExtractInstagramCode(rawUrl);
+  if (fast) return fast;
+  if (!rawUrl.toLowerCase().includes("instagram.com")) return null;
   try {
     const u = new URL(rawUrl);
     if (!u.hostname.toLowerCase().includes("instagram.com")) return null;
@@ -158,7 +233,16 @@ export function extractInstagramCode(
 }
 
 export function extractPinterestPinId(rawUrl: string): string | null {
-  const candidate = resolveImportCandidateUrl(rawUrl) ?? rawUrl.trim();
+  if (!rawUrl) return null;
+  const candidate =
+    rawUrl.startsWith("http://") || rawUrl.startsWith("https://")
+      ? rawUrl.trim()
+      : (resolveImportCandidateUrl(rawUrl) ?? rawUrl.trim());
+  if (!candidate.includes("pinterest") && !candidate.includes("PINTEREST")) return null;
+
+  const fastNumeric = candidate.match(PIN_NUMERIC_FAST_RE);
+  if (fastNumeric?.[1]) return fastNumeric[1];
+
   try {
     const u = new URL(candidate);
     if (!isPinterestHostname(u.hostname)) return null;
@@ -175,24 +259,28 @@ export function extractPinterestPinId(rawUrl: string): string | null {
 }
 
 export function normalizeSocialUrl(rawUrl: string): string {
-  const resolved = resolveImportCandidateUrl(rawUrl) ?? rawUrl.trim();
+  const resolved =
+    rawUrl.startsWith("http://") || rawUrl.startsWith("https://")
+      ? rawUrl.trim()
+      : (resolveImportCandidateUrl(rawUrl) ?? rawUrl.trim());
+
+  const ig = fastExtractInstagramCode(resolved) ?? extractInstagramCode(resolved);
+  if (ig) {
+    return `https://www.instagram.com/${ig.kind}/${ig.code}/`;
+  }
+  const ytId = extractYoutubeVideoId(resolved);
+  if (ytId) {
+    return /\/shorts\//i.test(resolved)
+      ? `https://www.youtube.com/shorts/${ytId}`
+      : `https://www.youtube.com/watch?v=${ytId}`;
+  }
+  const pinId = extractPinterestPinId(resolved);
+  if (pinId) {
+    return `https://www.pinterest.com/pin/${pinId}/`;
+  }
+
   try {
     const u = new URL(resolved);
-    const ytId = extractYoutubeVideoId(resolved);
-    if (ytId) {
-      return u.pathname.startsWith("/shorts/")
-        ? `https://www.youtube.com/shorts/${ytId}`
-        : `https://www.youtube.com/watch?v=${ytId}`;
-    }
-    const ig = extractInstagramCode(resolved);
-    if (ig) {
-      return `https://www.instagram.com/${ig.kind}/${ig.code}/`;
-    }
-    const pinId = extractPinterestPinId(resolved);
-    if (pinId) {
-      return `https://www.pinterest.com/pin/${pinId}/`;
-    }
-
     // Strip common tracking params for pin.it / generic URLs
     const dropParams = [
       "utm_source",
@@ -217,7 +305,174 @@ export function normalizeSocialUrl(rawUrl: string): string {
   }
 }
 
+function computeUrlTokens(rawUrl: string): {
+  trimmed: string;
+  compKey: string;
+  igCode: string | null;
+  ytId: string | null;
+  pinId: string | null;
+} {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { trimmed: "", compKey: "", igCode: null, ytId: null, pinId: null };
+  }
+  const resolved =
+    trimmed.startsWith("http://") || trimmed.startsWith("https://")
+      ? trimmed
+      : (resolveImportCandidateUrl(trimmed) ?? trimmed);
+
+  const ig = fastExtractInstagramCode(resolved);
+  if (ig) {
+    return {
+      trimmed,
+      compKey: `instagram.com/${ig.kind}/${ig.code}`,
+      igCode: ig.code,
+      ytId: null,
+      pinId: null,
+    };
+  }
+  const ytId = extractYoutubeVideoId(resolved);
+  if (ytId) {
+    return {
+      trimmed,
+      compKey: resolved.includes("/shorts/")
+        ? `youtube.com/shorts/${ytId}`
+        : `youtube.com/watch?v=${ytId}`,
+      igCode: null,
+      ytId,
+      pinId: null,
+    };
+  }
+  const pinId = extractPinterestPinId(resolved);
+  if (pinId) {
+    return {
+      trimmed,
+      compKey: `pinterest.com/pin/${pinId}`,
+      igCode: null,
+      ytId: null,
+      pinId,
+    };
+  }
+
+  return {
+    trimmed,
+    compKey: resolved
+      .toLowerCase()
+      .replace(/^https?:\/\/(?:www\.|m\.)?/i, "")
+      .split(/[?#]/)[0]!
+      .replace(/\/+$/, ""),
+    igCode: null,
+    ytId: null,
+    pinId: null,
+  };
+}
+
+/**
+ * Normalizes any URL for instant duplicate comparison by stripping protocol,
+ * `www.`/`m.`, query params (`?igsh=...`, etc.), hashes, and trailing slashes.
+ */
+export function normalizeUrlComparisonKey(rawUrl: string): string {
+  return computeUrlTokens(rawUrl).compKey;
+}
+
+export interface MutableVaultUrlMatcher {
+  has: (candidateUrl: string) => boolean;
+  add: (vaultUrl: string) => void;
+}
+
+export function buildMutableVaultUrlMatcher(existingUrls: string[]): MutableVaultUrlMatcher {
+  const existingKeys = new Set<string>();
+  const existingIgCodes = new Set<string>();
+  const existingYtIds = new Set<string>();
+  const existingPinIds = new Set<string>();
+
+  const add = (raw: string) => {
+    if (!raw) return;
+    const { trimmed, compKey, igCode, ytId, pinId } = computeUrlTokens(raw);
+    if (!trimmed) return;
+    existingKeys.add(trimmed);
+    if (compKey) existingKeys.add(compKey);
+    if (igCode) existingIgCodes.add(igCode);
+    if (ytId) existingYtIds.add(ytId);
+    if (pinId) existingPinIds.add(pinId);
+  };
+
+  for (const raw of existingUrls) {
+    add(raw);
+  }
+
+  const has = (rawCandidate: string): boolean => {
+    const { trimmed, compKey, igCode, ytId, pinId } = computeUrlTokens(rawCandidate);
+    if (!trimmed) return false;
+    if (existingKeys.has(trimmed)) return true;
+    if (compKey && existingKeys.has(compKey)) return true;
+    if (igCode && existingIgCodes.has(igCode)) return true;
+    if (ytId && existingYtIds.has(ytId)) return true;
+    if (pinId && existingPinIds.has(pinId)) return true;
+    return false;
+  };
+
+  return { has, add };
+}
+
+export function buildVaultUrlMatcher(existingUrls: string[]): (candidateUrl: string) => boolean {
+  return buildMutableVaultUrlMatcher(existingUrls).has;
+}
+
+export function filterNewLinksAgainstVault<T extends { url: string; normalizedUrl?: string }>(
+  links: T[],
+  existingUrls: string[],
+): { newLinks: T[]; skippedCount: number } {
+  const existingKeys = new Set<string>();
+  const existingIgCodes = new Set<string>();
+  const existingYtIds = new Set<string>();
+  const existingPinIds = new Set<string>();
+
+  for (const raw of existingUrls) {
+    if (!raw) continue;
+    const { trimmed, compKey, igCode, ytId, pinId } = computeUrlTokens(raw);
+    if (!trimmed) continue;
+    existingKeys.add(trimmed);
+    if (compKey) existingKeys.add(compKey);
+    if (igCode) existingIgCodes.add(igCode);
+    if (ytId) existingYtIds.add(ytId);
+    if (pinId) existingPinIds.add(pinId);
+  }
+
+  const seenBatchKeys = new Set<string>();
+  const newLinks: T[] = [];
+
+  for (const link of links) {
+    const candidate = link.url || link.normalizedUrl || "";
+    const { trimmed, compKey, igCode, ytId, pinId } = computeUrlTokens(candidate);
+    if (!trimmed) continue;
+
+    if (
+      existingKeys.has(trimmed) ||
+      (compKey && existingKeys.has(compKey)) ||
+      (igCode && existingIgCodes.has(igCode)) ||
+      (ytId && existingYtIds.has(ytId)) ||
+      (pinId && existingPinIds.has(pinId))
+    ) {
+      continue;
+    }
+
+    if (compKey && seenBatchKeys.has(compKey)) continue;
+    if (compKey) seenBatchKeys.add(compKey);
+    newLinks.push(link);
+  }
+
+  return {
+    newLinks,
+    skippedCount: links.length - newLinks.length,
+  };
+}
+
 export function areSocialUrlsEquivalent(urlA: string, urlB: string): boolean {
+  const keyA = normalizeUrlComparisonKey(urlA);
+  const keyB = normalizeUrlComparisonKey(urlB);
+  if (keyA && keyB && keyA === keyB) return true;
+
   const normA = normalizeSocialUrl(urlA);
   const normB = normalizeSocialUrl(urlB);
   if (normA === normB) return true;
@@ -304,10 +559,141 @@ function addFoundLink(
   return true;
 }
 
+function extractInstagramCollectionFromObj(
+  obj: Record<string, unknown>,
+  fallbackCollection?: string,
+): string | undefined {
+  const labelValues = obj["label_values"];
+  if (Array.isArray(labelValues)) {
+    for (const lv of labelValues) {
+      if (lv && typeof lv === "object" && !Array.isArray(lv)) {
+        const lvObj = lv as Record<string, unknown>;
+        if (lvObj["label"] === "Name" && typeof lvObj["value"] === "string") {
+          const cleaned = cleanBoardLabel(lvObj["value"]);
+          if (cleaned) return cleaned;
+        }
+      }
+    }
+  }
+
+  for (const key of [
+    "collection_name",
+    "collectionName",
+    "collection_title",
+    "collectionTitle",
+    "collection",
+    "folder",
+    "folder_name",
+  ]) {
+    if (typeof obj[key] === "string") {
+      const cleaned = cleanBoardLabel(obj[key] as string);
+      if (cleaned) return cleaned;
+    }
+  }
+
+  const smd = obj["string_map_data"];
+  if (smd && typeof smd === "object" && !Array.isArray(smd)) {
+    const smdObj = smd as Record<string, unknown>;
+    for (const smdKey of ["Collection Name", "Collection", "Folder", "Name"]) {
+      const entry = smdObj[smdKey];
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const val = (entry as Record<string, unknown>)["value"];
+        if (typeof val === "string") {
+          const cleaned = cleanBoardLabel(val);
+          if (cleaned) return cleaned;
+        }
+      }
+    }
+  }
+
+  // Instagram nested collection container: { title: "chicken recipes", media: [...] } or { name: "food", items: [...] }
+  if (
+    (Array.isArray(obj["media"]) ||
+      Array.isArray(obj["saved_saved_media"]) ||
+      Array.isArray(obj["string_list_data"])) &&
+    (typeof obj["title"] === "string" || typeof obj["name"] === "string")
+  ) {
+    const rawLabel = typeof obj["name"] === "string" ? obj["name"] : (obj["title"] as string);
+    // Avoid using "Collection" placeholder header itself as label
+    if (!/^collection$/i.test(rawLabel.trim())) {
+      const cleaned = cleanBoardLabel(rawLabel);
+      if (cleaned) return cleaned;
+    }
+  }
+
+  return fallbackCollection;
+}
+
+function isInstagramCollectionHeaderMarker(obj: Record<string, unknown>): string | undefined {
+  // Instagram's interleaved saved_saved_collections format puts a header object:
+  // { title: "Collection", string_map_data: { Name: { value: "chicken recipes" }, ... } }
+  // right before the media objects belonging to that collection.
+  if (
+    isPinterestPinObject(obj) ||
+    Array.isArray(obj["media"]) ||
+    Array.isArray(obj["pins"]) ||
+    Array.isArray(obj["items"]) ||
+    Array.isArray(obj["posts"]) ||
+    Array.isArray(obj["dict"])
+  ) {
+    return undefined;
+  }
+
+  const titleVal = typeof obj["title"] === "string" ? obj["title"].trim() : "";
+  const isCollectionTitle = /^collection$/i.test(titleVal);
+
+  const hasPostUrl = Object.values(obj).some((v) => {
+    if (
+      typeof v === "string" &&
+      (extractInstagramCode(v) || extractYoutubeVideoId(v) || extractPinterestPinId(v))
+    )
+      return true;
+    if (v && typeof v === "object") {
+      const href =
+        (v as Record<string, unknown>)["href"] ??
+        (v as Record<string, unknown>)["url"] ??
+        (v as Record<string, unknown>)["link"];
+      if (
+        typeof href === "string" &&
+        (extractInstagramCode(href) || extractYoutubeVideoId(href) || extractPinterestPinId(href))
+      )
+        return true;
+    }
+    return false;
+  });
+
+  const smd = obj["string_map_data"];
+  if (smd && typeof smd === "object" && !Array.isArray(smd)) {
+    const smdObj = smd as Record<string, unknown>;
+    const nameEntry = smdObj["Name"] ?? smdObj["Collection Name"] ?? smdObj["Collection"];
+    if (nameEntry && typeof nameEntry === "object" && !Array.isArray(nameEntry)) {
+      const val = (nameEntry as Record<string, unknown>)["value"];
+      if (typeof val === "string" && val.trim()) {
+        if (isCollectionTitle || !hasPostUrl) {
+          return cleanBoardLabel(val);
+        }
+      }
+    }
+  }
+
+  if (isCollectionTitle && !hasPostUrl) {
+    const label = obj["name"] ?? obj["title"];
+    if (typeof label === "string") {
+      const cleaned = cleanBoardLabel(label);
+      if (cleaned && !/^collection$/i.test(cleaned)) return cleaned;
+    }
+  }
+
+  return undefined;
+}
+
 function extractBoardFromJsonObj(
   obj: Record<string, unknown>,
   fallbackBoard?: string,
 ): string | undefined {
+  const igCol = extractInstagramCollectionFromObj(obj, undefined);
+  if (igCol) return igCol;
+
   if (typeof obj["board"] === "string") {
     const b = cleanBoardLabel(obj["board"]);
     if (b) return b;
@@ -358,6 +744,30 @@ function isPinterestPinObject(obj: Record<string, unknown>): boolean {
   return pinSignals.some((k) => k in obj);
 }
 
+const GENERIC_HINT_TITLE_WORDS = new Set([
+  "collection",
+  "media",
+  "saved",
+  "instagram",
+  "reel",
+  "reels",
+  "post",
+  "posts",
+  "video",
+  "photo",
+  "dict",
+  "label_values",
+]);
+
+function cleanCandidateHintTitle(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.replace(/\s+/g, " ").trim();
+  if (!trimmed || trimmed.length < 3) return undefined;
+  if (/^https?:\/\//i.test(trimmed)) return undefined;
+  if (GENERIC_HINT_TITLE_WORDS.has(trimmed.toLowerCase())) return undefined;
+  return trimmed.slice(0, 140);
+}
+
 function collectFromJsonValue(
   value: unknown,
   found: Map<string, ParsedImportLink>,
@@ -383,34 +793,60 @@ function collectFromJsonValue(
     return;
   }
   if (Array.isArray(value)) {
-    for (const item of value) collectFromJsonValue(item, found, contextTitle, contextBoard);
+    let activeCollection = contextBoard;
+    for (const item of value) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const headerCollection = isInstagramCollectionHeaderMarker(item as Record<string, unknown>);
+        if (headerCollection) {
+          activeCollection = headerCollection;
+          continue;
+        }
+      }
+      collectFromJsonValue(item, found, contextTitle, activeCollection);
+    }
     return;
   }
   if (value && typeof value === "object") {
     const obj = value as Record<string, unknown>;
     const boardHere = extractBoardFromJsonObj(obj, contextBoard);
     const candidateTitle =
-      typeof obj["title"] === "string" && obj["title"].trim()
-        ? obj["title"].trim().slice(0, 140)
-        : typeof obj["grid_title"] === "string" && obj["grid_title"].trim()
-          ? obj["grid_title"].trim().slice(0, 140)
-          : typeof obj["name"] === "string" &&
-              !Array.isArray(obj["pins"]) &&
-              !Array.isArray(obj["items"])
-            ? obj["name"].trim().slice(0, 140)
-            : typeof obj["description"] === "string" && obj["description"].trim()
-              ? obj["description"].trim().slice(0, 120)
-              : typeof obj["note"] === "string" && obj["note"].trim()
-                ? obj["note"].trim().slice(0, 120)
-                : contextTitle;
+      cleanCandidateHintTitle(obj["title"]) ??
+      cleanCandidateHintTitle(obj["grid_title"]) ??
+      (!Array.isArray(obj["pins"]) && !Array.isArray(obj["items"])
+        ? cleanCandidateHintTitle(obj["name"])
+        : undefined) ??
+      cleanCandidateHintTitle(obj["description"])?.slice(0, 120) ??
+      cleanCandidateHintTitle(obj["note"])?.slice(0, 120) ??
+      contextTitle;
+
+    for (const directKey of ["href", "uri", "url"]) {
+      const directVal = obj[directKey];
+      if (typeof directVal === "string" && directVal.trim()) {
+        addFoundLink(found, directVal, candidateTitle, boardHere);
+      }
+    }
 
     const beforeCount = found.size;
     for (const [k, v] of Object.entries(obj)) {
-      // Handle keyed map of boards: { "Food": [ ...pins... ], "Outfits": [ ... ] }
+      // Handle keyed map of boards or inherit collection name (boardHere)
       const mapBoard =
-        Array.isArray(v) && !["pins", "items", "saved_saved_media", "data", "sections"].includes(k)
-          ? (cleanBoardLabel(k) ?? boardHere)
-          : boardHere;
+        boardHere ??
+        (Array.isArray(v) &&
+        ![
+          "pins",
+          "items",
+          "saved_saved_media",
+          "saved_saved_collections",
+          "media",
+          "data",
+          "sections",
+          "string_list_data",
+          "label_values",
+          "dict",
+          "posts",
+        ].includes(k)
+          ? (cleanBoardLabel(k) ?? contextBoard)
+          : contextBoard);
       collectFromJsonValue(v, found, candidateTitle, mapBoard);
     }
 
@@ -569,10 +1005,10 @@ export function parseImportFileContent(
     }
   }
 
+  const isAlreadyInVault = buildVaultUrlMatcher(existingUrls);
+
   const all = Array.from(found.values());
-  const links = all.filter(
-    (item) => !existingUrls.some((existing) => areSocialUrlsEquivalent(existing, item.url)),
-  );
+  const links = all.filter((item) => !isAlreadyInVault(item.url));
   const newUrlSet = new Set(links.map((l) => l.normalizedUrl));
 
   const boardStats = new Map<string, { count: number; newCount: number }>();
@@ -588,11 +1024,17 @@ export function parseImportFileContent(
     .map(([name, counts]) => ({ name, count: counts.count, newCount: counts.newCount }))
     .sort((a, b) => b.newCount - a.newCount || a.name.localeCompare(b.name));
 
+  const igCount = all.filter((i) => i.platform === "instagram").length;
+  const pinCount = all.filter((i) => i.platform === "pinterest").length;
+  const exportKind: BulkParseResult["exportKind"] =
+    igCount > 0 && igCount >= pinCount ? "instagram" : pinCount > 0 ? "pinterest" : "generic";
+
   return {
     totalFound: all.length,
     duplicateCount: all.length - links.length,
     links,
     boards,
+    exportKind,
   };
 }
 
@@ -638,4 +1080,117 @@ export function extractSharedRecipeInput(params: {
   }
 
   return null;
+}
+
+export function parsePastedRecipeUrls(rawInput: string): ParsedImportLink[] {
+  const tokens = rawInput
+    .split(/[\s,\n\r]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const seenKeys = new Set<string>();
+  const links: ParsedImportLink[] = [];
+
+  for (const token of tokens) {
+    const resolved = resolveImportCandidateUrl(token);
+    if (!resolved || !isSafeHttpUrl(resolved)) continue;
+    const platform = detectPlatform(resolved);
+    if (!platform) continue;
+    const normalizedUrl = normalizeSocialUrl(resolved);
+    const key = normalizeUrlComparisonKey(normalizedUrl) || normalizedUrl.toLowerCase();
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    links.push({
+      url: resolved,
+      normalizedUrl,
+      platform,
+    });
+  }
+
+  return links;
+}
+
+export function checkRecipeExistsInVault(
+  candidate: { url?: string; title?: string },
+  existingRecipes: Array<{ source_url?: string | null; title?: string }>,
+): boolean {
+  if (candidate.url) {
+    const normCandidate = normalizeSocialUrl(candidate.url);
+    const foundByUrl = existingRecipes.some((r) => {
+      if (!r.source_url) return false;
+      return (
+        areSocialUrlsEquivalent(r.source_url, candidate.url!) ||
+        normalizeSocialUrl(r.source_url) === normCandidate
+      );
+    });
+    if (foundByUrl) return true;
+  }
+  if (candidate.title && candidate.title.trim().length > 2) {
+    const candidateTitleLower = candidate.title.trim().toLowerCase();
+    const foundByTitle = existingRecipes.some((r) => {
+      if (!r.title) return false;
+      const rTitleLower = r.title.trim().toLowerCase();
+      return (
+        rTitleLower === candidateTitleLower ||
+        rTitleLower.includes(candidateTitleLower) ||
+        candidateTitleLower.includes(rTitleLower)
+      );
+    });
+    if (foundByTitle) return true;
+  }
+  return false;
+}
+
+/**
+ * Clears any stale seenUrls or import history cache in localStorage or sessionStorage
+ * to guarantee that only truly saved recipes in the database table are marked as 'Already in Vault'.
+ */
+export function clearStaleSeenUrlsState(): void {
+  if (typeof window === "undefined") return;
+  try {
+    const knownKeys = [
+      "seenUrls",
+      "seen_urls",
+      "seenUrlsList",
+      "syncchef_seen_urls",
+      "syncchef_seenUrls",
+      "imported_urls",
+      "syncchef_imported_urls",
+      "syncchef_import_history",
+      "import_history",
+      "syncchef_imported_history",
+      "importedUrls",
+    ];
+    for (const k of knownKeys) {
+      try {
+        window.localStorage.removeItem(k);
+        window.sessionStorage?.removeItem(k);
+      } catch {
+        // ignore
+      }
+    }
+    if (window.localStorage) {
+      const toRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const key = window.localStorage.key(i);
+        if (
+          key &&
+          (/seen_?urls?/i.test(key) ||
+            /imported_?urls?/i.test(key) ||
+            /syncchef_.*seen/i.test(key) ||
+            /import_?history/i.test(key))
+        ) {
+          toRemove.push(key);
+        }
+      }
+      toRemove.forEach((k) => {
+        try {
+          window.localStorage.removeItem(k);
+        } catch {
+          // ignore
+        }
+      });
+    }
+  } catch {
+    // Ignore storage errors in restricted iframes
+  }
 }

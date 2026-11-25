@@ -1,9 +1,18 @@
-import { getResolvedRecipeMeta, stripRecipeMeta, type RecipeCompanionMeta } from "./companion-meta";
+import {
+  getRecipeCreatorName,
+  getResolvedRecipeMeta,
+  normalizeSmartTags,
+  stripRecipeMeta,
+  type RecipeCompanionMeta,
+} from "./companion-meta";
 import type { Ingredient, Recipe } from "./recipes";
+export { isCompletedVaultRecipe, isIncompleteOrFailedRecipe } from "./recipes";
 import { areSocialUrlsEquivalent } from "./import-parsers";
+import { doIngredientsMatchWithAliases } from "./pantry-staples";
+import { readCustomCookbooks } from "./cookbooks";
 
 // ============================================================================
-// 1. "WHAT'S IN MY FRIDGE?" PANTRY MATCHER
+// 1. "WHAT'S IN MY FRIDGE?" PANTRY MATCHER (WITH STAPLES & REGIONAL ALIASES)
 // ============================================================================
 
 export const FRIDGE_STAPLES = [
@@ -18,53 +27,46 @@ export const FRIDGE_STAPLES = [
   "Tomatoes",
 ] as const;
 
+import type { NutritionEstimate } from "./companion-meta";
+
 export interface PantryMatchResult {
   recipe: Recipe;
   matchPercent: number;
   matchedCount: number;
+  stapleMatchedCount: number;
+  urgentMatchCount: number;
+  matchedUrgentItems: string[];
   totalIngredients: number;
   matchedIngredients: string[];
   missingIngredients: string[];
 }
 
-function normalizeIngredientToken(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (cleaned.endsWith("oes") && cleaned.length > 4) return cleaned.slice(0, -2);
-  if (cleaned.endsWith("ies") && cleaned.length > 4) return `${cleaned.slice(0, -3)}y`;
-  if (cleaned.endsWith("s") && !cleaned.endsWith("ss") && cleaned.length > 3) {
-    return cleaned.slice(0, -1);
-  }
-  return cleaned;
-}
-
-function ingredientMatchesPantry(
+function ingredientMatchesOwnedList(
   canonicalName: string,
   displayText: string,
-  pantryTokens: string[],
+  ownedItems: string[],
 ): boolean {
-  const normCanonical = normalizeIngredientToken(canonicalName);
-  const normDisplay = normalizeIngredientToken(displayText);
-  return pantryTokens.some((token) => {
-    if (!token) return false;
-    return (
-      normCanonical === token ||
-      normCanonical.includes(token) ||
-      token.includes(normCanonical) ||
-      normDisplay.includes(token)
-    );
-  });
+  return ownedItems.some(
+    (owned) =>
+      doIngredientsMatchWithAliases(canonicalName, owned) ||
+      doIngredientsMatchWithAliases(displayText, owned),
+  );
 }
 
 export function scoreRecipesByPantry(
   recipes: Recipe[],
   pantryItems: string[],
+  permanentStaples: string[] = [],
+  urgentItems: string[] = [],
 ): PantryMatchResult[] {
-  const pantryTokens = Array.from(
-    new Set(pantryItems.map(normalizeIngredientToken).filter((t) => t.length > 1)),
+  const urgentOwned = Array.from(
+    new Set(urgentItems.map((s) => s.trim()).filter((s) => s.length > 1)),
+  );
+  const fridgeOwned = Array.from(
+    new Set([...pantryItems, ...urgentOwned].map((s) => s.trim()).filter((s) => s.length > 1)),
+  );
+  const staplesOwned = Array.from(
+    new Set(permanentStaples.map((s) => s.trim()).filter((s) => s.length > 1)),
   );
 
   const scored = recipes.map((recipe) => {
@@ -74,6 +76,9 @@ export function scoreRecipesByPantry(
         recipe,
         matchPercent: 0,
         matchedCount: 0,
+        stapleMatchedCount: 0,
+        urgentMatchCount: 0,
+        matchedUrgentItems: [],
         totalIngredients: 0,
         matchedIngredients: [],
         missingIngredients: [],
@@ -82,20 +87,44 @@ export function scoreRecipesByPantry(
 
     const matchedIngredients: string[] = [];
     const missingIngredients: string[] = [];
+    const matchedUrgentSet = new Set<string>();
+    let stapleMatchedCount = 0;
 
     for (const ing of ings) {
-      if (ingredientMatchesPantry(ing.canonical_name, ing.display_text, pantryTokens)) {
+      const inFridge = ingredientMatchesOwnedList(
+        ing.canonical_name,
+        ing.display_text,
+        fridgeOwned,
+      );
+      const inStaples =
+        !inFridge && ingredientMatchesOwnedList(ing.canonical_name, ing.display_text, staplesOwned);
+
+      for (const u of urgentOwned) {
+        if (
+          doIngredientsMatchWithAliases(ing.canonical_name, u) ||
+          doIngredientsMatchWithAliases(ing.display_text, u)
+        ) {
+          matchedUrgentSet.add(u);
+        }
+      }
+
+      if (inFridge || inStaples) {
         matchedIngredients.push(ing.canonical_name);
+        if (inStaples) stapleMatchedCount++;
       } else {
         missingIngredients.push(ing.canonical_name);
       }
     }
 
     const matchPercent = Math.round((matchedIngredients.length / ings.length) * 100);
+    const matchedUrgentItems = Array.from(matchedUrgentSet);
     return {
       recipe,
       matchPercent,
       matchedCount: matchedIngredients.length,
+      stapleMatchedCount,
+      urgentMatchCount: matchedUrgentItems.length,
+      matchedUrgentItems,
       totalIngredients: ings.length,
       matchedIngredients,
       missingIngredients,
@@ -103,6 +132,19 @@ export function scoreRecipesByPantry(
   });
 
   return scored.sort((a, b) => {
+    const aHasUrgent = a.urgentMatchCount > 0 ? 1 : 0;
+    const bHasUrgent = b.urgentMatchCount > 0 ? 1 : 0;
+    if (bHasUrgent !== aHasUrgent) return bHasUrgent - aHasUrgent;
+
+    if (aHasUrgent && bHasUrgent) {
+      if (b.urgentMatchCount !== a.urgentMatchCount) {
+        return b.urgentMatchCount - a.urgentMatchCount;
+      }
+      const prepDiff = (a.recipe.prep_time_minutes ?? 999) - (b.recipe.prep_time_minutes ?? 999);
+      if (prepDiff !== 0) return prepDiff;
+      if (b.matchPercent !== a.matchPercent) return b.matchPercent - a.matchPercent;
+    }
+
     if (b.matchPercent !== a.matchPercent) return b.matchPercent - a.matchPercent;
     if (b.matchedCount !== a.matchedCount) return b.matchedCount - a.matchedCount;
     return (a.recipe.prep_time_minutes ?? 999) - (b.recipe.prep_time_minutes ?? 999);
@@ -501,7 +543,130 @@ export function filterRecipesForRandomizer(
 // 5. NEEDS REVIEW / UNCATEGORIZED FILTER & QUICK MOOD BAR (UPGRADE PACK 3)
 // ============================================================================
 
+export function isQuickLinkRecipe(recipe: Recipe): boolean {
+  if (recipe.sync_status === "quick_link" || recipe.sync_status === "needs_caption") return true;
+  const meta = getResolvedRecipeMeta(recipe);
+  if (meta.quickLinkNeedsCaption) return true;
+  const flavorLower = (recipe.flavor_profile ?? "").toLowerCase();
+  return flavorLower.includes("quick link / needs caption");
+}
+
+const GENERIC_QUICK_LINK_NAMES = new Set([
+  "quick link",
+  "needs caption",
+  "uncategorized",
+  "uncategorised",
+  "media",
+  "collection",
+  "saved",
+  "instagram",
+  "reel",
+  "post",
+]);
+
+export interface QuickLinkCardDetails {
+  collectionName: string | null;
+  shortcode: string | null;
+  creatorName: string | null;
+  headerLabel: string;
+  displayTitle: string;
+  failureReason: string | null;
+}
+
+export function getQuickLinkCardDetails(recipe: Recipe): QuickLinkCardDetails {
+  const meta = getResolvedRecipeMeta(recipe);
+  const creatorName = getRecipeCreatorName(recipe);
+  const igMatch = recipe.source_url.match(/instagram\.com\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+  const shortcode = igMatch?.[1] ?? null;
+
+  let collectionName: string | null = null;
+  const collectionCandidates = [...recipe.cuisine, ...(meta.tags ?? [])];
+  for (const raw of collectionCandidates) {
+    const cleaned = raw.trim();
+    if (!cleaned) continue;
+    if (GENERIC_QUICK_LINK_NAMES.has(cleaned.toLowerCase())) continue;
+    collectionName = cleaned;
+    break;
+  }
+
+  // Fallback: parse "<Collection> • <Shortcode>" from saved title if cuisine/tags lacked it
+  if (!collectionName) {
+    const parenMatch = recipe.title.match(/^Instagram Recipe \(([^•)]+)(?:\s*•\s*[^)]+)?\)$/i);
+    if (parenMatch?.[1]) {
+      const candidate = parenMatch[1].trim();
+      if (
+        candidate &&
+        candidate !== shortcode &&
+        !GENERIC_QUICK_LINK_NAMES.has(candidate.toLowerCase())
+      ) {
+        collectionName = candidate;
+      }
+    }
+  }
+
+  const trimmedTitle = recipe.title.trim();
+  const isGenericTitle = !trimmedTitle || GENERIC_QUICK_LINK_NAMES.has(trimmedTitle.toLowerCase());
+
+  const headerLabel = collectionName
+    ? `${collectionName} Reel`
+    : recipe.platform === "pinterest"
+      ? "Pinterest Pin"
+      : "Instagram Reel";
+
+  const displayTitle = isGenericTitle
+    ? collectionName && shortcode
+      ? `Instagram Recipe (${collectionName} • ${shortcode})`
+      : collectionName
+        ? `${collectionName} Reel`
+        : shortcode
+          ? `Instagram Recipe (${shortcode})`
+          : headerLabel
+    : trimmedTitle;
+
+  const reasonMatch = stripRecipeMeta(recipe.raw_text).match(/(?:^|\n)Reason:\s*(.+)$/im);
+  const failureReason = meta.quickLinkReason?.trim() || reasonMatch?.[1]?.trim() || null;
+
+  return {
+    collectionName,
+    shortcode,
+    creatorName,
+    headerLabel,
+    displayTitle,
+    failureReason,
+  };
+}
+
+export function extractQuickLinkCollections(
+  recipes: Recipe[],
+): Array<{ name: string; count: number }> {
+  const counts = new Map<string, { label: string; count: number }>();
+  for (const r of recipes) {
+    if (!isQuickLinkRecipe(r)) continue;
+    const { collectionName } = getQuickLinkCardDetails(r);
+    if (!collectionName) continue;
+    const key = collectionName.toLowerCase();
+    const existing = counts.get(key);
+    if (existing) {
+      existing.count++;
+    } else {
+      counts.set(key, { label: collectionName, count: 1 });
+    }
+  }
+  return Array.from(counts.values())
+    .map((e) => ({ name: e.label, count: e.count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
+export function getRecipeSyncErrorReason(recipe: Recipe): string | null {
+  const meta = getResolvedRecipeMeta(recipe);
+  const reasonMatch = stripRecipeMeta(recipe.raw_text).match(/(?:^|\n)Reason:\s*(.+)$/im);
+  return meta.quickLinkReason?.trim() || reasonMatch?.[1]?.trim() || recipe.flavor_profile || null;
+}
+
 export function needsRecipeReview(recipe: Recipe): boolean {
+  if (isQuickLinkRecipe(recipe)) return false;
+  if (recipe.sync_status === "pending" || recipe.sync_status === "extracting") return false;
+
   const titleLower = recipe.title.toLowerCase();
   const flavorLower = (recipe.flavor_profile ?? "").toLowerCase();
   const rawLower = stripRecipeMeta(recipe.raw_text).toLowerCase();
@@ -523,7 +688,7 @@ export function needsRecipeReview(recipe: Recipe): boolean {
 }
 
 export type QuickMoodId =
-  "must_try" | "under_15" | "street_food_desis" | "high_protein" | "sweet_cravings";
+  "must_try" | "under_15" | "low_cleanup" | "street_food_desis" | "high_protein" | "sweet_cravings";
 
 export interface QuickMoodOption {
   id: QuickMoodId;
@@ -533,10 +698,49 @@ export interface QuickMoodOption {
 export const QUICK_MOODS: QuickMoodOption[] = [
   { id: "must_try", label: "🔥 Must-Try Queue" },
   { id: "under_15", label: "⚡ Under 15 Mins" },
+  { id: "low_cleanup", label: "🧹 1-Pan / Low Cleanup" },
   { id: "street_food_desis", label: "🇮🇳 Street Food & Desis" },
   { id: "high_protein", label: "💪 High-Protein" },
   { id: "sweet_cravings", label: "🍰 Sweet Cravings" },
 ];
+
+export function getLowCleanupEffortLabel(recipe: Recipe): string | null {
+  const equipLower = recipe.equipment.map((e) => e.toLowerCase().trim()).filter(Boolean);
+  const steps = Array.isArray(recipe.instructions) ? recipe.instructions.map(String) : [];
+  const textHay = [recipe.title, ...recipe.dietary_tags, ...equipLower, ...steps]
+    .join(" ")
+    .toLowerCase();
+
+  if (/\bno[\s-]?cook\b/.test(textHay)) return "No-Cook";
+  if (
+    equipLower.some((e) => e.includes("air fryer")) ||
+    /\bair[\s-]?fry(er|ing)?\b/.test(textHay)
+  ) {
+    return "Air Fryer";
+  }
+  if (
+    equipLower.length === 1 &&
+    (equipLower[0]?.includes("blender") || equipLower[0]?.includes("food processor"))
+  ) {
+    return "Blender-Only";
+  }
+  if (/\b(one[\s-]?pan|one[\s-]?pot|sheet[\s-]?pan|single skillet)\b/.test(textHay)) {
+    return "One-Pan";
+  }
+  if (
+    equipLower.length === 1 &&
+    steps.length > 0 &&
+    steps.length <= 5 &&
+    (recipe.prep_time_minutes == null || recipe.prep_time_minutes <= 25)
+  ) {
+    return "1-Vessel";
+  }
+  return null;
+}
+
+export function isLowCleanupRecipe(recipe: Recipe): boolean {
+  return getLowCleanupEffortLabel(recipe) !== null;
+}
 
 export function matchesQuickMood(
   recipe: Recipe,
@@ -560,6 +764,8 @@ export function matchesQuickMood(
       return Boolean(resolvedMeta.mustTry);
     case "under_15":
       return recipe.prep_time_minutes != null && recipe.prep_time_minutes <= 15;
+    case "low_cleanup":
+      return isLowCleanupRecipe(recipe);
     case "street_food_desis":
       return /indian|desi|pakistani|south asian|street food|chaat|paneer|masala|biryani|samosa|dosa|tikka|pakora|pav|bhaji|momos|vada|chutney|paratha|kathi|golgappa|pani puri|tandoori|tadka|chole|dal|lassi/.test(
         hay,
@@ -824,10 +1030,12 @@ export function buildVaultBackupPayload(recipes: Recipe[]) {
     recipeCount: recipes.length,
     recipes: recipes.map((r) => {
       const meta = getResolvedRecipeMeta(r);
+      const creatorName = getRecipeCreatorName(r);
       return {
         id: r.id,
         title: r.title,
         platform: r.platform,
+        creator_name: creatorName,
         source_url: r.source_url,
         thumbnail_url: r.thumbnail_url,
         cuisine: r.cuisine,
@@ -852,6 +1060,7 @@ export function buildVaultBackupPayload(recipes: Recipe[]) {
     }),
     mealPlan,
     shoppingList,
+    cookbooks: readCustomCookbooks(),
   };
 }
 
@@ -918,4 +1127,921 @@ export function findMatchingVaultRecipesForPairing(
     .sort((a, b) => b.score - a.score);
 
   return scored.slice(0, 2).map((s) => s.recipe);
+}
+
+// ============================================================================
+// 8. UPGRADE PACK 4: ZERO-WASTE LEFTOVER CHAIN, FLAVOR BADGES & PREP SELECTION
+// ============================================================================
+
+const PERISHABLE_INGREDIENT_RULES: Array<{ label: string; keywords: string[] }> = [
+  { label: "Paneer", keywords: ["paneer"] },
+  { label: "Spinach", keywords: ["spinach", "palak"] },
+  { label: "Mushrooms", keywords: ["mushroom", "shiitake", "cremini", "portobello"] },
+  { label: "Cream", keywords: ["heavy cream", "whipping cream", "double cream", "cream", "malai"] },
+  { label: "Yogurt", keywords: ["yogurt", "greek yogurt", "curd", "dahi"] },
+  {
+    label: "Cheese",
+    keywords: ["mozzarella", "cheddar", "parmesan", "ricotta", "mascarpone", "feta", "cheese"],
+  },
+  {
+    label: "Fresh Herbs",
+    keywords: [
+      "cilantro",
+      "coriander",
+      "mint",
+      "basil",
+      "parsley",
+      "dill",
+      "chives",
+      "curry leaves",
+    ],
+  },
+  { label: "Scallions", keywords: ["scallion", "green onion", "spring onion"] },
+  { label: "Fresh Ginger", keywords: ["ginger"] },
+  { label: "Lemon / Lime", keywords: ["lemon", "lime"] },
+  { label: "Tomatoes", keywords: ["tomato", "cherry tomato"] },
+  { label: "Zucchini", keywords: ["zucchini", "courgette"] },
+  { label: "Bell Pepper", keywords: ["bell pepper", "capsicum"] },
+  { label: "Eggplant", keywords: ["eggplant", "aubergine", "brinjal"] },
+  { label: "Broccoli / Cauliflower", keywords: ["broccoli", "cauliflower"] },
+  { label: "Cabbage", keywords: ["cabbage"] },
+  { label: "Avocado", keywords: ["avocado"] },
+  { label: "Cucumber", keywords: ["cucumber"] },
+  { label: "Chicken", keywords: ["chicken"] },
+  { label: "Eggs", keywords: ["egg", "eggs", "egg yolk"] },
+  { label: "Tofu / Tempeh", keywords: ["tofu", "tempeh"] },
+  { label: "Seafood", keywords: ["salmon", "shrimp", "prawn", "fish", "tuna"] },
+  { label: "Coconut Milk", keywords: ["coconut milk", "coconut cream"] },
+  { label: "Milk / Buttermilk", keywords: ["buttermilk", "whole milk", "milk"] },
+  {
+    label: "Berries / Fruit",
+    keywords: ["mango", "berry", "berries", "strawberry", "blueberry", "banana", "apple"],
+  },
+  { label: "Bread / Wraps", keywords: ["tortilla", "naan", "pita", "bread", "brioche", "bun"] },
+];
+
+function extractPerishableLabels(recipe: Recipe): string[] {
+  const matched = new Set<string>();
+  const hayList = recipe.recipe_ingredients.map((i) =>
+    `${i.canonical_name} ${i.display_text}`.toLowerCase(),
+  );
+
+  for (const rule of PERISHABLE_INGREDIENT_RULES) {
+    const found = hayList.some((hay) =>
+      rule.keywords.some((kw) => {
+        if (kw === "cream" && hay.includes("ice cream")) return false;
+        if (kw === "milk" && hay.includes("coconut milk")) return false;
+        return hay.includes(kw);
+      }),
+    );
+    if (found) matched.add(rule.label);
+  }
+
+  return Array.from(matched);
+}
+
+export interface LeftoverChainMatch {
+  recipe: Recipe;
+  sharedPerishables: string[];
+  overlapScore: number;
+}
+
+export function findZeroWasteLeftoverMatches(
+  currentRecipe: Recipe,
+  allRecipes: Recipe[],
+  limit = 3,
+): LeftoverChainMatch[] {
+  const currentPerishables = new Set(extractPerishableLabels(currentRecipe));
+  if (currentPerishables.size === 0) return [];
+
+  const matches: LeftoverChainMatch[] = [];
+
+  for (const candidate of allRecipes) {
+    if (candidate.id === currentRecipe.id) continue;
+    const candidatePerishables = extractPerishableLabels(candidate);
+    const shared = candidatePerishables.filter((label) => currentPerishables.has(label));
+    if (shared.length === 0) continue;
+
+    matches.push({
+      recipe: candidate,
+      sharedPerishables: shared,
+      overlapScore: shared.length,
+    });
+  }
+
+  matches.sort((a, b) => {
+    if (b.overlapScore !== a.overlapScore) return b.overlapScore - a.overlapScore;
+    return (a.recipe.prep_time_minutes ?? 999) - (b.recipe.prep_time_minutes ?? 999);
+  });
+
+  return matches.slice(0, limit);
+}
+
+const SENSORY_FLAVOR_RULES: Array<{ badge: string; pattern: RegExp }> = [
+  {
+    badge: "Fiery",
+    pattern:
+      /\b(spicy|fiery|chili|chilli|sriracha|gochujang|habanero|jalapeno|cayenne|numbing|sichuan|vindaloo|peri|hot sauce|red pepper flakes)\b/i,
+  },
+  {
+    badge: "Tangy & Bright",
+    pattern:
+      /\b(tangy|bright|zesty|lime|lemon|citrus|tamarind|amchur|vinegar|sumac|yuzu|chaat|pickle|sour)\b/i,
+  },
+  {
+    badge: "Umami Bomb",
+    pattern:
+      /\b(umami|miso|soy sauce|tamari|fish sauce|oyster sauce|mushroom|parmesan|worcestershire|fermented|broth|teriyaki|savory)\b/i,
+  },
+  {
+    badge: "Smoky & Spiced",
+    pattern:
+      /\b(smoky|charred|tandoori|cumin|garam masala|cardamom|smoked paprika|chipotle|roasted|masala|tikka|tadka)\b/i,
+  },
+  {
+    badge: "Creamy & Rich",
+    pattern:
+      /\b(creamy|rich|velvety|silky|heavy cream|mascarpone|butter|ghee|coconut milk|makhani|alfredo|cheesy|avocado)\b/i,
+  },
+  {
+    badge: "Crisp & Crunchy",
+    pattern:
+      /\b(crispy|crunchy|crunch|crackling|tempura|panko|air-fried|air fryer|pakora|samosa|toasted|flaky)\b/i,
+  },
+  {
+    badge: "Sweet-Heavy",
+    pattern:
+      /\b(sweet|dessert|caramel|honey|maple|condensed milk|jaggery|chocolate|brownie|cake|cookie|halwa|gulab|kheer|glaze)\b/i,
+  },
+  {
+    badge: "Herbaceous",
+    pattern: /\b(herbaceous|cilantro|basil|mint|parsley|dill|pesto|chutney|scallion)\b/i,
+  },
+];
+
+export function deriveSensoryFlavorBadges(recipe: Recipe): string[] {
+  const hay = [
+    recipe.flavor_profile ?? "",
+    recipe.title,
+    ...recipe.meal_type,
+    ...recipe.dietary_tags,
+    ...recipe.recipe_ingredients.map((i) => `${i.canonical_name} ${i.display_text}`),
+  ].join(" ");
+
+  const badges: string[] = [];
+  for (const rule of SENSORY_FLAVOR_RULES) {
+    if (rule.pattern.test(hay)) {
+      badges.push(rule.badge);
+    }
+    if (badges.length >= 3) break;
+  }
+
+  return badges;
+}
+
+export function getUniqueRecipesFromIds(recipes: Recipe[], recipeIds: string[]): Recipe[] {
+  const byId = new Map(recipes.map((r) => [r.id, r]));
+  const seen = new Set<string>();
+  const resolved: Recipe[] = [];
+  for (const id of recipeIds) {
+    if (seen.has(id)) continue;
+    const match = byId.get(id);
+    if (match) {
+      seen.add(id);
+      resolved.push(match);
+    }
+  }
+  return resolved;
+}
+
+// ============================================================================
+// 9. UPGRADE PACK 5: COOKING TIMELINE & "MAKE AGAIN" FAVORITES
+// ============================================================================
+
+export interface CookingHistoryEntry {
+  recipe: Recipe;
+  cookedAt: string;
+  rating: number | null;
+  notes: string;
+}
+
+export function buildCookingHistory(
+  recipes: Recipe[],
+  metaOverride?: (recipe: Recipe) => RecipeCompanionMeta,
+): {
+  timeline: CookingHistoryEntry[];
+  makeAgainFavorites: CookingHistoryEntry[];
+} {
+  const entries: CookingHistoryEntry[] = [];
+
+  for (const recipe of recipes) {
+    const meta = metaOverride ? metaOverride(recipe) : getResolvedRecipeMeta(recipe);
+    const journal = meta.journal;
+    if (!journal?.cooked) continue;
+    entries.push({
+      recipe,
+      cookedAt: journal.updatedAt || recipe.created_at,
+      rating: journal.rating ?? null,
+      notes: journal.notes ?? "",
+    });
+  }
+
+  const timeline = [...entries].sort(
+    (a, b) => new Date(b.cookedAt).getTime() - new Date(a.cookedAt).getTime(),
+  );
+
+  const makeAgainFavorites = [...entries]
+    .filter((e) => e.rating != null && e.rating >= 4)
+    .sort((a, b) => {
+      const rDiff = (b.rating ?? 0) - (a.rating ?? 0);
+      if (rDiff !== 0) return rDiff;
+      return new Date(b.cookedAt).getTime() - new Date(a.cookedAt).getTime();
+    });
+
+  return {
+    timeline,
+    makeAgainFavorites:
+      makeAgainFavorites.length > 0 ? makeAgainFavorites.slice(0, 6) : timeline.slice(0, 4),
+  };
+}
+
+// ============================================================================
+// 10. UPGRADE PACK 6: CREATOR HUB, VERSION COMPARISON, VISUAL DONENESS CUES
+// ============================================================================
+
+export interface CreatorHubEntry {
+  creatorName: string;
+  normalizedKey: string;
+  recipeCount: number;
+  platforms: string[];
+  recipes: Recipe[];
+}
+
+export function buildCreatorHub(recipes: Recipe[]): CreatorHubEntry[] {
+  const byKey = new Map<
+    string,
+    { creatorName: string; platforms: Set<string>; recipes: Recipe[] }
+  >();
+
+  for (const recipe of recipes) {
+    const rawCreator = getRecipeCreatorName(recipe);
+    if (!rawCreator) continue;
+    const key = rawCreator.toLowerCase();
+    const entry = byKey.get(key);
+    if (entry) {
+      entry.recipes.push(recipe);
+      entry.platforms.add(recipe.platform);
+    } else {
+      byKey.set(key, {
+        creatorName: rawCreator,
+        platforms: new Set([recipe.platform]),
+        recipes: [recipe],
+      });
+    }
+  }
+
+  return Array.from(byKey.entries())
+    .map(([normalizedKey, val]) => ({
+      creatorName: val.creatorName,
+      normalizedKey,
+      recipeCount: val.recipes.length,
+      platforms: Array.from(val.platforms),
+      recipes: val.recipes,
+    }))
+    .sort((a, b) => b.recipeCount - a.recipeCount || a.creatorName.localeCompare(b.creatorName));
+}
+
+const DISH_MODIFIER_WORDS = new Set([
+  ...TITLE_FILLER_WORDS,
+  "classic",
+  "traditional",
+  "street",
+  "spicy",
+  "crispy",
+  "creamy",
+  "cheesy",
+  "garlic",
+  "butter",
+  "roasted",
+  "baked",
+  "fried",
+  "air",
+  "fryer",
+  "one",
+  "pan",
+  "pot",
+  "skillet",
+  "healthy",
+  "high",
+  "protein",
+  "vegan",
+  "vegetarian",
+  "veg",
+  "keto",
+  "gluten",
+  "free",
+  "ultimate",
+  "perfect",
+  "restaurant",
+  "min",
+  "mins",
+  "minute",
+  "minutes",
+  "bombay",
+  "mumbai",
+  "delhi",
+  "indian",
+  "japanese",
+  "korean",
+  "italian",
+  "thai",
+  "mexican",
+  "sichuan",
+  "schezwan",
+  "loaded",
+  "super",
+  "lazy",
+  "weeknight",
+  "midnight",
+]);
+
+const SIGNATURE_SINGLE_DISH_ANCHORS = new Set([
+  "lasagna",
+  "frankie",
+  "tiramisu",
+  "shakshuka",
+  "risotto",
+  "biryani",
+  "ramen",
+  "gnocchi",
+  "focaccia",
+  "cheesecake",
+  "paella",
+  "falafel",
+  "pad",
+  "carbonara",
+  "bolognese",
+  "pesto",
+  "alfredo",
+  "teriyaki",
+  "tikka",
+  "pav",
+  "chole",
+  "dosa",
+  "samosa",
+  "momos",
+  "dumplings",
+  "quesadilla",
+  "enchiladas",
+  "brownies",
+  "cookies",
+  "tacos",
+  "noodles",
+  "pasta",
+  "curry",
+  "sandwich",
+  "wrap",
+  "pizza",
+  "pancakes",
+]);
+
+const GENERIC_DISH_ANCHORS = new Set([
+  "noodles",
+  "pasta",
+  "curry",
+  "sandwich",
+  "wrap",
+  "pizza",
+  "tacos",
+  "cookies",
+  "pancakes",
+  "salad",
+  "soup",
+  "rice",
+  "bowl",
+  "chicken",
+  "paneer",
+  "tofu",
+  "egg",
+  "eggs",
+]);
+
+export function extractDishCoreTokens(title: string): string[] {
+  return title
+    .toLowerCase()
+    .replace(/\b\d+\s*[-]?\s*(?:min|mins|minute|minutes)\b/g, " ")
+    .replace(/[^a-z\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 2 && !DISH_MODIFIER_WORDS.has(w));
+}
+
+export function areSimilarDishVersions(titleA: string, titleB: string): boolean {
+  const normA = normalizeRecipeTitle(titleA);
+  const normB = normalizeRecipeTitle(titleB);
+  if (normA && normB && normA === normB) return true;
+
+  const coreA = extractDishCoreTokens(titleA);
+  const coreB = extractDishCoreTokens(titleB);
+  if (coreA.length === 0 || coreB.length === 0) return false;
+
+  const setA = new Set(coreA);
+  const setB = new Set(coreB);
+  const shared = Array.from(setA).filter((t) => setB.has(t));
+  if (shared.length === 0) return false;
+
+  const minLen = Math.min(setA.size, setB.size);
+  const unionLen = new Set([...setA, ...setB]).size;
+  const jaccard = unionLen > 0 ? shared.length / unionLen : 0;
+
+  // Same exact distinctive dish name (e.g. "Lasagna", "Frankie", "Tiramisu", "Shakshuka")
+  if (shared.some((w) => SIGNATURE_SINGLE_DISH_ANCHORS.has(w) && !GENERIC_DISH_ANCHORS.has(w))) {
+    return true;
+  }
+
+  // Multi-word core overlap (e.g. "Chili Oil Noodles" vs "Garlic Chili Oil Ramen Noodles")
+  if (shared.length >= 2 && (jaccard >= 0.45 || shared.length / minLen >= 0.66)) {
+    return true;
+  }
+
+  return jaccard >= 0.65;
+}
+
+export interface SimilarDishGroup {
+  id: string;
+  dishName: string;
+  recipes: Recipe[];
+}
+
+function formatDishGroupTitle(recipes: Recipe[]): string {
+  const counts = new Map<string, number>();
+  for (const r of recipes) {
+    for (const token of extractDishCoreTokens(r.title)) {
+      counts.set(token, (counts.get(token) ?? 0) + 1);
+    }
+  }
+  const sharedTokens = Array.from(counts.entries())
+    .filter(([, count]) => count >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .map(([token]) => token.charAt(0).toUpperCase() + token.slice(1));
+
+  if (sharedTokens.length > 0) {
+    return sharedTokens.slice(0, 3).join(" ");
+  }
+  return recipes[0]?.title ?? "Similar Dish";
+}
+
+export function findSimilarDishGroups(recipes: Recipe[]): SimilarDishGroup[] {
+  const n = recipes.length;
+  const visited = new Set<string>();
+  const groups: SimilarDishGroup[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const seed = recipes[i];
+    if (!seed || visited.has(seed.id)) continue;
+
+    const cluster: Recipe[] = [seed];
+    visited.add(seed.id);
+
+    // Expand cluster transitively against already-clustered titles
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let j = 0; j < n; j++) {
+        const cand = recipes[j];
+        if (!cand || visited.has(cand.id)) continue;
+        if (cluster.some((member) => areSimilarDishVersions(member.title, cand.title))) {
+          cluster.push(cand);
+          visited.add(cand.id);
+          changed = true;
+        }
+      }
+    }
+
+    if (cluster.length >= 2) {
+      const dishName = formatDishGroupTitle(cluster);
+      groups.push({
+        id: `sim_${cluster
+          .map((r) => r.id)
+          .join("_")
+          .slice(0, 36)}`,
+        dishName,
+        recipes: cluster,
+      });
+    }
+  }
+
+  return groups.sort((a, b) => b.recipes.length - a.recipes.length);
+}
+
+export function findSimilarVersionsForRecipe(target: Recipe, allRecipes: Recipe[]): Recipe[] {
+  return allRecipes.filter(
+    (other) => other.id !== target.id && areSimilarDishVersions(target.title, other.title),
+  );
+}
+
+export interface CookingStepRichSegment {
+  type: "text" | "time" | "measurement" | "cue";
+  text: string;
+  seconds?: number | undefined;
+  amountHint?: string | undefined;
+}
+
+const DONENESS_SENSORY_ANCHORS =
+  "(?:golden(?:\\s+brown)?|deep\\s+golden|light\\s+brown|browned|caramelized|caramelizes|translucent|soft(?:ened)?|tender|wilt(?:ed|s)?|blister(?:ed|s)?|char(?:red|s)?|crisp(?:y|ed|s)?|crunchy|bubbl(?:ing|y|es)|simmer(?:ing)?|thicken(?:s|ed)?|coats?\\s+the\\s+back|glossy|glaze[sd]?|reduce[sd]?|evaporate[sd]?|absorbe[sd]?|oil\\s+separates?|ghee\\s+separates?|fat\\s+renders?|fragrant|aromatic|aroma|nutty|raw\\s+smell|melt(?:s|ed)|ooz(?:ing|es)|puff(?:s|ed)?\\s+up|doubled\\s+in\\s+size|set(?:s)?|firm|al\\s+dente|peaks?\\s+form|stiff\\s+peaks|soft\\s+peaks|ribbon\\s+stage|sizzl(?:ing|es)|crispy\\s+edges|fork[\\s-]tender|knife[\\s-]tender|opaque|flak(?:es|y)|internal\\s+temp|cooked\\s+through|no\\s+longer\\s+pink|dry\\s+to\\s+touch|pulls?\\s+away|clean\\s+toothpick|toothpick\\s+comes\\s+out\\s+clean|lightly\\s+toasted|deeply\\s+toasted|smoking\\s+hot|shimmering)";
+
+const VISUAL_DONENESS_CUE_REGEX = new RegExp(
+  `\\b(?:(?:until|till)\\s+(?:(?!\\b(?:until|till)\\b)[^.,!?;]){0,55}?${DONENESS_SENSORY_ANCHORS}(?:\\s+(?:and|or|at|on|around|along)\\s+(?:the\\s+)?(?:edges|sides|top|bottom|surface|crisp(?:y|ed)?|browned|golden(?:\\s+brown)?|bubbl(?:ing|y)|fragrant|tender|translucent|caramelized|thickened|melted|set)){0,2}|to\\s+(?:a\\s+)?(?:golden\\s+brown|deep\\s+golden|crisp|light\\s+golden|caramelized|rolling\\s+boil|gentle\\s+simmer|ribbon\\s+stage|stiff\\s+peaks|soft\\s+peaks))`,
+  "gi",
+);
+
+function trimCueBeforeTrailingTimeOrComma(rawCue: string): string {
+  // Trim trailing clauses like ", about 5 minutes", ", for 3–4 mins", or ", then ..."
+  let cleaned =
+    rawCue.split(
+      /(?:,\s*(?:about|approx\.?|roughly|around|for|then|and\s+then|or\s+until)\b|;\s*)/i,
+    )[0] ?? rawCue;
+  cleaned = cleaned.replace(
+    /\s+\bfor\s+\d+(?:\s*[-–to]+\s*\d+)?\s*(?:secs?|seconds?|mins?|minutes?|hrs?|hours?)\b.*$/i,
+    "",
+  );
+  cleaned = cleaned.replace(/[,:;.\s]+$/, "").trim();
+  return cleaned;
+}
+
+export function extractVisualDonenessCues(step: string): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+
+  for (const m of step.matchAll(VISUAL_DONENESS_CUE_REGEX)) {
+    const candidate = trimCueBeforeTrailingTimeOrComma(m[0]);
+    if (candidate.length < 6 || candidate.length > 90) continue;
+    const key = candidate.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      found.push(candidate);
+    }
+  }
+  return found;
+}
+
+export function parseCookingStepSegments(
+  step: string,
+  ingredients: Ingredient[] = [],
+  scale = 1,
+): { segments: CookingStepRichSegment[]; cues: string[] } {
+  const baseSegments = parseStepWithInlineMeasurements(step, ingredients, scale);
+  const cues = extractVisualDonenessCues(step);
+  if (cues.length === 0) {
+    return { segments: baseSegments, cues: [] };
+  }
+
+  const cueRegex = new RegExp(
+    `(${cues
+      .map((c) => escapeRegex(c))
+      .sort((a, b) => b.length - a.length)
+      .join("|")})`,
+    "gi",
+  );
+
+  const enriched: CookingStepRichSegment[] = [];
+  for (const seg of baseSegments) {
+    if (seg.type !== "text") {
+      enriched.push(seg);
+      continue;
+    }
+
+    let cursor = 0;
+    for (const m of seg.text.matchAll(cueRegex)) {
+      const idx = m.index ?? 0;
+      if (idx > cursor) {
+        enriched.push({ type: "text", text: seg.text.slice(cursor, idx) });
+      }
+      enriched.push({ type: "cue", text: m[0] });
+      cursor = idx + m[0].length;
+    }
+    if (cursor < seg.text.length) {
+      enriched.push({ type: "text", text: seg.text.slice(cursor) });
+    }
+  }
+
+  return { segments: enriched, cues };
+}
+
+// ============================================================================
+// 11. UPGRADE PACK 7: FOOD DNA ANALYTICS & LIVE SCALED NUTRITION CALCULATOR
+// ============================================================================
+
+export interface FoodDnaStats {
+  totalRecipes: number;
+  cookedCount: number;
+  savedOnlyCount: number;
+  cookedPct: number;
+  topCuisines: Array<{ name: string; count: number; pct: number }>;
+  topIngredients: Array<{ name: string; count: number }>;
+  sweetCount: number;
+  savoryCount: number;
+  sweetPct: number;
+  savoryPct: number;
+  platformSplit: Array<{
+    platform: "youtube" | "instagram" | "pinterest";
+    label: string;
+    count: number;
+    pct: number;
+  }>;
+}
+
+const SKIPPED_DNA_INGREDIENTS = new Set(["water", "ice", "ice cubes", "warm water", "cold water"]);
+
+export function computeFoodDnaStats(recipes: Recipe[]): FoodDnaStats {
+  const totalRecipes = recipes.length;
+  let cookedCount = 0;
+  let sweetCount = 0;
+  const cuisineCounts = new Map<string, number>();
+  const ingredientCounts = new Map<string, { label: string; count: number }>();
+  const platformCounts: Record<"youtube" | "instagram" | "pinterest", number> = {
+    youtube: 0,
+    instagram: 0,
+    pinterest: 0,
+  };
+
+  for (const r of recipes) {
+    const meta = getResolvedRecipeMeta(r);
+    if (meta.journal?.cooked) cookedCount++;
+
+    if (r.platform === "youtube" || r.platform === "instagram" || r.platform === "pinterest") {
+      platformCounts[r.platform]++;
+    }
+
+    if (matchesQuickMood(r, "sweet_cravings", meta)) {
+      sweetCount++;
+    }
+
+    const seenCuisineForRecipe = new Set<string>();
+    for (const rawC of r.cuisine) {
+      const cleaned = rawC.trim();
+      if (!cleaned || /^uncategori[sz]ed$/i.test(cleaned)) continue;
+      const key = cleaned.toLowerCase();
+      if (seenCuisineForRecipe.has(key)) continue;
+      seenCuisineForRecipe.add(key);
+      cuisineCounts.set(cleaned, (cuisineCounts.get(cleaned) ?? 0) + 1);
+    }
+
+    const seenIngForRecipe = new Set<string>();
+    for (const ing of r.recipe_ingredients) {
+      const canon = ing.canonical_name.trim().toLowerCase();
+      if (!canon || SKIPPED_DNA_INGREDIENTS.has(canon) || seenIngForRecipe.has(canon)) continue;
+      seenIngForRecipe.add(canon);
+      const displayLabel = canon.replace(/\b\w/g, (ch) => ch.toUpperCase());
+      const existing = ingredientCounts.get(canon);
+      if (existing) {
+        existing.count++;
+      } else {
+        ingredientCounts.set(canon, { label: displayLabel, count: 1 });
+      }
+    }
+  }
+
+  const totalCuisineMentions = Array.from(cuisineCounts.values()).reduce((sum, n) => sum + n, 0);
+  const topCuisines = Array.from(cuisineCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 6)
+    .map(([name, count]) => ({
+      name,
+      count,
+      pct: totalCuisineMentions > 0 ? Math.round((count / totalCuisineMentions) * 100) : 0,
+    }));
+
+  const topIngredients = Array.from(ingredientCounts.values())
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+    .slice(0, 8)
+    .map((entry) => ({ name: entry.label, count: entry.count }));
+
+  const savoryCount = Math.max(0, totalRecipes - sweetCount);
+  const sweetPct = totalRecipes > 0 ? Math.round((sweetCount / totalRecipes) * 100) : 0;
+  const savoryPct = totalRecipes > 0 ? Math.max(0, 100 - sweetPct) : 0;
+  const cookedPct = totalRecipes > 0 ? Math.round((cookedCount / totalRecipes) * 100) : 0;
+
+  const platformSplit: FoodDnaStats["platformSplit"] = [
+    {
+      platform: "youtube",
+      label: "YouTube",
+      count: platformCounts.youtube,
+      pct: totalRecipes > 0 ? Math.round((platformCounts.youtube / totalRecipes) * 100) : 0,
+    },
+    {
+      platform: "instagram",
+      label: "Instagram",
+      count: platformCounts.instagram,
+      pct: totalRecipes > 0 ? Math.round((platformCounts.instagram / totalRecipes) * 100) : 0,
+    },
+    {
+      platform: "pinterest",
+      label: "Pinterest",
+      count: platformCounts.pinterest,
+      pct: totalRecipes > 0 ? Math.round((platformCounts.pinterest / totalRecipes) * 100) : 0,
+    },
+  ];
+
+  return {
+    totalRecipes,
+    cookedCount,
+    savedOnlyCount: Math.max(0, totalRecipes - cookedCount),
+    cookedPct,
+    topCuisines,
+    topIngredients,
+    sweetCount,
+    savoryCount,
+    sweetPct,
+    savoryPct,
+    platformSplit,
+  };
+}
+
+export interface MacroValues {
+  calories: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number;
+  sugar_g: number;
+}
+
+export interface ScaledNutritionBreakdown {
+  perServing: MacroValues;
+  scaledPortion: MacroValues;
+  totalRecipe: MacroValues;
+  baseServings: number;
+  scaledServings: number;
+  macroSplitPct: {
+    proteinPct: number;
+    carbsPct: number;
+    fatPct: number;
+  };
+}
+
+export function calculateScaledNutrition(
+  nutrition: NutritionEstimate,
+  scale = 1,
+): ScaledNutritionBreakdown {
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const baseServings = Math.max(1, Math.round(nutrition.servings || 2));
+  const scaledServings = Math.max(0.5, Math.round(baseServings * safeScale * 10) / 10);
+
+  const perServing: MacroValues = {
+    calories: Math.max(0, Math.round(nutrition.calories)),
+    protein_g: Math.max(0, Math.round(nutrition.protein_g)),
+    carbs_g: Math.max(0, Math.round(nutrition.carbs_g)),
+    fat_g: Math.max(0, Math.round(nutrition.fat_g)),
+    fiber_g: Math.max(0, Math.round(nutrition.fiber_g ?? 0)),
+    sugar_g: Math.max(0, Math.round(nutrition.sugar_g ?? 0)),
+  };
+
+  const scaleVals = (mult: number): MacroValues => ({
+    calories: Math.round(perServing.calories * mult),
+    protein_g: Math.round(perServing.protein_g * mult),
+    carbs_g: Math.round(perServing.carbs_g * mult),
+    fat_g: Math.round(perServing.fat_g * mult),
+    fiber_g: Math.round(perServing.fiber_g * mult),
+    sugar_g: Math.round(perServing.sugar_g * mult),
+  });
+
+  const proteinKcal = perServing.protein_g * 4;
+  const carbsKcal = perServing.carbs_g * 4;
+  const fatKcal = perServing.fat_g * 9;
+  const totalMacroKcal = proteinKcal + carbsKcal + fatKcal;
+
+  const proteinPct = totalMacroKcal > 0 ? Math.round((proteinKcal / totalMacroKcal) * 100) : 33;
+  const carbsPct = totalMacroKcal > 0 ? Math.round((carbsKcal / totalMacroKcal) * 100) : 34;
+  const fatPct = totalMacroKcal > 0 ? Math.max(0, 100 - proteinPct - carbsPct) : 33;
+
+  return {
+    perServing,
+    scaledPortion: scaleVals(safeScale),
+    totalRecipe: scaleVals(baseServings * safeScale),
+    baseServings,
+    scaledServings,
+    macroSplitPct: {
+      proteinPct,
+      carbsPct,
+      fatPct,
+    },
+  };
+}
+
+// ============================================================================
+// 12. SMART RECIPE TAGS, TAG CLOUD & MULTI-TAG FILTER
+// ============================================================================
+
+export const SMART_TAG_PRESETS = [
+  "Quick <15m",
+  "One-Pan",
+  "High-Protein",
+  "Street Food",
+  "Meal-Prep",
+  "Spicy",
+  "Kid-Friendly",
+  "Comfort Food",
+  "Air Fryer",
+  "Vegetarian",
+] as const;
+
+export function deriveSmartRecipeTags(
+  recipe: Recipe,
+  metaOverride?: RecipeCompanionMeta,
+): string[] {
+  const meta = metaOverride ?? getResolvedRecipeMeta(recipe);
+  const derived: string[] = [];
+
+  const hay = [
+    recipe.title,
+    recipe.flavor_profile ?? "",
+    ...recipe.cuisine,
+    ...recipe.meal_type,
+    ...recipe.dietary_tags,
+    ...recipe.equipment,
+    ...recipe.recipe_ingredients.map((i) => `${i.canonical_name} ${i.display_text}`),
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  if (recipe.prep_time_minutes != null && recipe.prep_time_minutes <= 15) {
+    derived.push("Quick <15m");
+  }
+  if (isLowCleanupRecipe(recipe)) {
+    const label = getLowCleanupEffortLabel(recipe);
+    derived.push(label === "Air Fryer" ? "Air Fryer" : "One-Pan");
+  }
+  if (matchesQuickMood(recipe, "high_protein", meta)) {
+    derived.push("High-Protein");
+  }
+  if (matchesQuickMood(recipe, "street_food_desis", meta)) {
+    derived.push("Street Food");
+  }
+  if (
+    /\b(spicy|chili|chilli|sriracha|gochujang|jalapeno|fiery|cayenne|masala|pepper)\b/.test(hay)
+  ) {
+    derived.push("Spicy");
+  }
+  if (/\b(meal[\s-]?prep|make[\s-]?ahead|batch|leftover|freezer)\b/.test(hay)) {
+    derived.push("Meal-Prep");
+  }
+  if (
+    recipe.dietary_tags.some((t) => /vegetarian/i.test(t)) ||
+    (/\b(paneer|tofu|cheese|pasta|potato|lentil|dal)\b/.test(hay) &&
+      !/\b(chicken|beef|pork|salmon|shrimp|fish|tuna|bacon|turkey)\b/.test(hay))
+  ) {
+    derived.push("Vegetarian");
+  }
+  if (
+    recipe.meal_type.some((m) => /dessert|breakfast|snack/i.test(m)) &&
+    !/\b(spicy|chili|fiery|numbing)\b/.test(hay)
+  ) {
+    derived.push("Kid-Friendly");
+  }
+
+  return normalizeSmartTags(derived).slice(0, 6);
+}
+
+export function getRecipeSmartTags(recipe: Recipe, metaOverride?: RecipeCompanionMeta): string[] {
+  const meta = metaOverride ?? getResolvedRecipeMeta(recipe);
+  if (meta.tags !== undefined) {
+    return normalizeSmartTags(meta.tags);
+  }
+  return deriveSmartRecipeTags(recipe, meta);
+}
+
+export function buildVaultTagCloud(recipes: Recipe[]): Array<{ tag: string; count: number }> {
+  const counts = new Map<string, { label: string; count: number }>();
+
+  for (const r of recipes) {
+    const tags = getRecipeSmartTags(r);
+    const seenForRecipe = new Set<string>();
+    for (const tag of tags) {
+      const key = tag.toLowerCase();
+      if (seenForRecipe.has(key)) continue;
+      seenForRecipe.add(key);
+      const existing = counts.get(key);
+      if (existing) {
+        existing.count++;
+      } else {
+        counts.set(key, { label: tag, count: 1 });
+      }
+    }
+  }
+
+  return Array.from(counts.values())
+    .map((entry) => ({ tag: entry.label, count: entry.count }))
+    .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+}
+
+export function recipeMatchesSelectedTags(
+  recipe: Recipe,
+  selectedTags: string[],
+  metaOverride?: RecipeCompanionMeta,
+): boolean {
+  if (selectedTags.length === 0) return true;
+  const recipeTagKeys = new Set(
+    getRecipeSmartTags(recipe, metaOverride).map((t) => t.toLowerCase()),
+  );
+  return selectedTags.every((t) => recipeTagKeys.has(t.toLowerCase()));
 }

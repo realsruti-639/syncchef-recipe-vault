@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Recipe } from "./recipes";
 import { scaleIngredientText } from "./power-features";
+import { isIngredientInPermanentPantry, usePermanentPantry } from "./pantry-staples";
 
 export type GroceryCategory = "Produce" | "Protein" | "Dairy" | "Pantry & Spices";
 
@@ -110,6 +111,57 @@ export function addRecipeToShoppingList(
   return { addedCount, alreadyPresentCount };
 }
 
+export function addFeastMenuToShoppingList(
+  entries: Array<{ recipe: Recipe; multiplier: number }>,
+): { addedCount: number; updatedCount: number; recipeCount: number } {
+  const current = readItems();
+  const next = [...current];
+  let addedCount = 0;
+  let updatedCount = 0;
+  let recipeCount = 0;
+
+  for (const { recipe, multiplier } of entries) {
+    if (!recipe.recipe_ingredients.length) continue;
+    recipeCount++;
+    for (const ing of recipe.recipe_ingredients) {
+      const scaledDisplay = scaleIngredientText(ing.display_text, multiplier);
+      const existingIdx = next.findIndex(
+        (item) =>
+          item.recipeId === recipe.id &&
+          item.canonicalName.toLowerCase() === ing.canonical_name.toLowerCase(),
+      );
+      if (existingIdx >= 0) {
+        const existing = next[existingIdx]!;
+        if (existing.displayText !== scaledDisplay) {
+          next[existingIdx] = {
+            ...existing,
+            displayText: scaledDisplay,
+            checked: false,
+          };
+          updatedCount++;
+        }
+        continue;
+      }
+      next.push({
+        id: `${recipe.id}:${ing.id}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+        recipeId: recipe.id,
+        recipeTitle: recipe.title,
+        canonicalName: ing.canonical_name,
+        displayText: scaledDisplay,
+        category: mapIngredientCategory(ing.category, ing.canonical_name),
+        checked: false,
+        addedAt: new Date().toISOString(),
+      });
+      addedCount++;
+    }
+  }
+
+  if (addedCount > 0 || updatedCount > 0) {
+    writeItems(next);
+  }
+  return { addedCount, updatedCount, recipeCount };
+}
+
 export function toggleShoppingItem(id: string) {
   const next = readItems().map((item) =>
     item.id === id ? { ...item, checked: !item.checked } : item,
@@ -147,8 +199,32 @@ export function groupShoppingItems(
   return grouped;
 }
 
+export function filterShoppingItemsByPantry(
+  items: ShoppingListItem[],
+  staples: string[],
+  hideStaples: boolean,
+): {
+  visibleItems: ShoppingListItem[];
+  stapleItemIds: Set<string>;
+  hiddenStaplesCount: number;
+} {
+  const stapleItemIds = new Set<string>();
+  for (const item of items) {
+    if (isIngredientInPermanentPantry(item.canonicalName, item.displayText, staples)) {
+      stapleItemIds.add(item.id);
+    }
+  }
+  const visibleItems = hideStaples ? items.filter((item) => !stapleItemIds.has(item.id)) : items;
+  return {
+    visibleItems,
+    stapleItemIds,
+    hiddenStaplesCount: stapleItemIds.size,
+  };
+}
+
 export function useShoppingList() {
   const [items, setItems] = useState<ShoppingListItem[]>(() => readItems());
+  const { staples, hideInGrocery, setHideStaplesInGrocery } = usePermanentPantry();
 
   useEffect(() => {
     const sync = () => setItems(readItems());
@@ -161,12 +237,22 @@ export function useShoppingList() {
     };
   }, []);
 
-  const grouped = groupShoppingItems(items);
-  const uncheckedCount = items.filter((i) => !i.checked).length;
-  const checkedCount = items.length - uncheckedCount;
+  const { visibleItems, stapleItemIds, hiddenStaplesCount } = useMemo(
+    () => filterShoppingItemsByPantry(items, staples, hideInGrocery),
+    [items, staples, hideInGrocery],
+  );
+
+  const grouped = useMemo(() => groupShoppingItems(visibleItems), [visibleItems]);
+  const uncheckedCount = visibleItems.filter((i) => !i.checked).length;
+  const checkedCount = visibleItems.length - uncheckedCount;
 
   return {
     items,
+    visibleItems,
+    stapleItemIds,
+    hiddenStaplesCount,
+    hideInGrocery,
+    setHideStaplesInGrocery,
     grouped,
     uncheckedCount,
     checkedCount,
